@@ -17,11 +17,9 @@ pub const CHOISI: COLORREF = rvb(0x1f5fbf);
 pub const ACCENT: COLORREF = rvb(0x5cc8c0);
 pub const TEXTE: COLORREF = rvb(0xf2f2f7);
 pub const DISCRET: COLORREF = rvb(0xa1a1aa);
-pub const ALERTE: COLORREF = rvb(0xe0a050);
 
 pub const GAUCHE: DRAW_TEXT_FORMAT = DT_LEFT;
 pub const CENTRE: DRAW_TEXT_FORMAT = DT_CENTER;
-pub const DROITE: DRAW_TEXT_FORMAT = DT_RIGHT;
 
 thread_local! { static POLICES: RefCell<HashMap<(i32, bool), isize>> = RefCell::new(HashMap::new()); }
 

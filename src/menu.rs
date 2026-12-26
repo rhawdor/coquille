@@ -17,13 +17,18 @@ const CHAMP: i32 = 58;
 const LIGNES: usize = 9;
 
 #[derive(Clone, Debug)]
-pub enum Cible { Raccourci(PathBuf), Appli(String) }
+pub enum Cible { Raccourci(PathBuf), Appli(String), Reglages, Fichiers }
 #[derive(Clone, Debug)]
-pub struct Entree { pub nom: String, cle: String, cible: Cible, icone: isize }
+pub struct Entree { pub nom: String, pub cle: String, cible: Cible, icone: isize }
+impl Entree {
+    pub fn symbole(&self) -> Option<&'static str> { match self.cible { Cible::Reglages => Some(crate::lisse::ENGRENAGE), Cible::Fichiers => Some(crate::lisse::DOSSIER), _ => None } }
+    /// L'adresse que le Shell comprend, pour lui demander une grande icone.
+    pub fn adresse(&self) -> Option<std::ffi::OsString> { match &self.cible { Cible::Raccourci(p) => Some(p.into()), Cible::Appli(id) => Some(format!("shell:AppsFolder\\{id}").into()), Cible::Reglages | Cible::Fichiers => None } }
+}
 #[derive(Clone)]
 enum Ligne { Appli(usize), Calcul(String), Executer(String) }
 
-struct Menu { index: Vec<Entree>, comptes: HashMap<String, u32>, saisie: String, lignes: Vec<Ligne>, choix: usize, haut: usize, ferme_a: std::time::Instant, tout: bool, pret: bool }
+struct Menu { index: Vec<Entree>, comptes: HashMap<String, u32>, saisie: String, lignes: Vec<Ligne>, choix: usize, haut: usize, ferme_a: std::time::Instant, grille: HWND, pret: bool }
 
 /// Minuscules sans accents : « ete » doit trouver « Été ».
 pub fn simplifier(s: &str) -> String {
@@ -47,6 +52,8 @@ fn parcourir(d: &Path, v: &mut Vec<Entree>, profondeur: u32) {
         if !p.extension().is_some_and(|x| ["lnk", "url", "appref-ms", "exe"].iter().any(|y| x.eq_ignore_ascii_case(y))) { continue; }
         let nom = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let bas = simplifier(&nom);
+        // Ces raccourcis de Windows menent a l'Explorateur ; leur nom sur le disque est toujours en anglais.
+        if ["file explorer", "control panel", "administrative tools", "this pc", "computer"].contains(&bas.as_str()) { continue; }
         if bas.contains("uninstall") || bas.contains("desinstaller") { continue; }
         v.push(Entree { cle: bas, icone: coque::icone(&p, false, true, false), cible: Cible::Raccourci(p), nom });
     }
@@ -64,6 +71,8 @@ fn applis_store(v: &mut Vec<Entree>) -> windows::core::Result<()> {
             let lire = |f| i.GetDisplayName(f).ok().map(|p: windows::core::PWSTR| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s });
             let (Some(nom), Some(id)) = (lire(SIGDN_NORMALDISPLAY), lire(SIGDN_PARENTRELATIVEPARSING)) else { continue };
             if !id.contains('!') { continue; }
+            // L'appli Parametres ne s'affiche pas sans explorer : les notres prennent sa place.
+            if id.to_lowercase().contains("immersivecontrolpanel") { continue; }
             let icone = SHGetIDListFromObject(&i).map_or(0, |p| { let r = coque::icone_pidl(p); CoTaskMemFree(Some(p as _)); r });
             v.push(Entree { cle: simplifier(&nom), nom, cible: Cible::Appli(id), icone });
         }
@@ -73,7 +82,7 @@ fn indexer(h: HWND) {
     let h = h.0 as isize;
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let mut v = vec![];
+        let mut v = vec![Entree { cle: "reglages parametres settings".into(), nom: "Réglages".into(), cible: Cible::Reglages, icone: 0 }, Entree { cle: "fichiers explorateur dossiers".into(), nom: "Fichiers".into(), cible: Cible::Fichiers, icone: 0 }];
         for id in [&FOLDERID_Programs, &FOLDERID_CommonPrograms] { if let Some(d) = coque::dossier_connu(id) { parcourir(&d, &mut v, 0); } }
         let _ = applis_store(&mut v);
         v.sort_by(|a, b| a.cle.cmp(&b.cle));
@@ -95,8 +104,7 @@ impl Menu {
         self.lignes = l.into_iter().map(|x| Ligne::Appli(x.2)).collect();
         if let Some(r) = calcul::calculer(&self.saisie) { self.lignes.insert(0, Ligne::Calcul(r)); }
         if !q.is_empty() { self.lignes.push(Ligne::Executer(self.saisie.trim().into())); }
-        // Champ vide : rien, sauf si on vient du Dock pour voir toutes les applis.
-        if q.is_empty() && !self.tout { self.lignes.clear(); }
+        if q.is_empty() { self.lignes.clear(); }
         self.choix = 0; self.haut = 0;
     }
     fn lancer(&mut self, h: HWND, n: usize) {
@@ -108,15 +116,16 @@ impl Menu {
                 let ok = s.split_once(' ').is_some_and(|(p, a)| ouvrir(p, a));
                 if !ok { message(h, &format!("Impossible d’ouvrir « {s} »."), MB_ICONINFORMATION); }
             },
-            Ligne::Appli(i) => {
-                let e = self.index[i].clone();
-                let c = self.comptes.entry(e.cle.clone()).or_insert(0);
-                *c += 1;
-                reg_ecrire(COMPTES, &e.cle, &c.to_string());
-                let ok = match &e.cible { Cible::Raccourci(p) => ouvrir(p, ""), Cible::Appli(id) => lancer_appli(id) };
-                if !ok { message(h, &format!("« {} » n’a pas voulu démarrer.", e.nom), MB_ICONWARNING); }
-            }
+            Ligne::Appli(i) => self.demarrer(h, i),
         }
+    }
+    fn demarrer(&mut self, h: HWND, i: usize) {
+        let Some(e) = self.index.get(i).cloned() else { return };
+        let c = self.comptes.entry(e.cle.clone()).or_insert(0);
+        *c += 1;
+        reg_ecrire(COMPTES, &e.cle, &c.to_string());
+        let ok = match &e.cible { Cible::Raccourci(p) => ouvrir(p, ""), Cible::Appli(id) => lancer_appli(id), Cible::Reglages => { crate::centre::ouvrir_reglages("affichage"); true } Cible::Fichiers => { ouvrir_dossier("".as_ref()); true } };
+        if !ok { message(h, &format!("« {} » n’a pas voulu démarrer.", e.nom), MB_ICONWARNING); }
     }
     fn visibles(&self) -> usize { self.lignes.len().clamp(1, LIGNES) }
     /// La fenetre n'est jamais plus haute que ses resultats.
@@ -181,16 +190,16 @@ fn cacher(h: HWND, m: &mut Menu) {
     m.ferme_a = std::time::Instant::now();
     unsafe { let _ = ShowWindow(h, SW_HIDE); }
 }
-pub fn basculer(h: HWND) { ouvrir_menu(h, false) }
-/// Depuis le Dock : la liste de toutes les applis.
-pub fn tout_montrer(h: HWND) { ouvrir_menu(h, true) }
-fn ouvrir_menu(h: HWND, tout: bool) {
+/// Depuis le Dock : toutes les applis, en grandes icones.
+pub fn tout_montrer(h: HWND) { if let Some(m) = etat::<Menu>(h) { crate::grille::basculer(m.grille); } }
+pub fn index(h: HWND) -> &'static [Entree] { etat::<Menu>(h).map_or(&[], |m| &m.index) }
+pub fn demarrer(h: HWND, i: usize) { if let Some(m) = etat::<Menu>(h) { m.demarrer(h, i); } }
+pub fn basculer(h: HWND) {
     let Some(m) = etat::<Menu>(h) else { return };
     unsafe {
         if IsWindowVisible(h).as_bool() { cacher(h, m); return; }
         // Le clic sur la barre vient de fermer le menu : ne pas le rouvrir aussitot.
         if m.ferme_a.elapsed().as_millis() < 200 { return; }
-        m.tout = tout;
         m.saisie.clear(); m.chercher(); m.ajuster(h);
         let _ = ShowWindow(h, SW_SHOW);
         premier_plan(h);
@@ -198,7 +207,7 @@ fn ouvrir_menu(h: HWND, tout: bool) {
     }
 }
 /// Windows refuse le premier plan a qui n'a pas recu la derniere touche ; une touche fictive l'accorde.
-fn premier_plan(h: HWND) {
+pub fn premier_plan(h: HWND) {
     unsafe {
         if !SetForegroundWindow(h).as_bool() || GetForegroundWindow() != h {
             keybd_event(0xE8, 0, KEYBD_EVENT_FLAGS(0), 0); keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
@@ -215,7 +224,7 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     match m {
         WM_PAINT => { peindre(h, |t| s.dessiner(h, t)); return LRESULT(0); }
         WM_ERASEBKGND => return LRESULT(1),
-        INDEX_PRET => { s.index = *Box::from_raw(l.0 as *mut Vec<Entree>); s.pret = true; s.chercher(); s.ajuster(h); }
+        INDEX_PRET => { s.index = *Box::from_raw(l.0 as *mut Vec<Entree>); s.pret = true; s.chercher(); s.ajuster(h); crate::grille::actualiser(s.grille); }
         WM_ACTIVATE if w.0 & 0xffff == 0 => cacher(h, s),
         WM_CHAR => {
             match char::from_u32(w.0 as u32) { Some('\u{8}') => { s.saisie.pop(); } Some(c) if !c.is_control() && s.saisie.len() < 200 => s.saisie.push(c), _ => return LRESULT(0) }
@@ -245,17 +254,12 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     redessiner(h);
     LRESULT(0)
 }
-/// L'appli Parametres est liee a explorer : sans lui elle demarre sans rien afficher. On propose les outils classiques.
-pub fn reglages(h: HWND) {
-    let l = [("Panneau de configuration", "control.exe"), ("Affichage", "desk.cpl"), ("Son", "mmsys.cpl"), ("Réseau", "ncpa.cpl"), ("Programmes installés", "appwiz.cpl"), ("Périphériques", "devmgmt.msc"), ("Gestionnaire des tâches", "taskmgr.exe")];
-    let noms: Vec<&str> = l.iter().map(|x| x.0).collect();
-    if let Some(i) = crate::commun::menu(h, &noms) { if !ouvrir(l[i].1, "") { message(h, "Cet outil n’est pas disponible sur ce Windows.", MB_ICONINFORMATION); } }
-}
 pub fn creer_menu() -> HWND {
     let comptes = reg_valeurs(HKEY_CURRENT_USER, COMPTES).into_iter().filter_map(|(n, v)| Some((n, v.parse().ok()?))).collect();
-    let m = Menu { index: vec![], comptes, saisie: String::new(), lignes: vec![], choix: 0, haut: 0, ferme_a: std::time::Instant::now() - std::time::Duration::from_secs(1), tout: false, pret: false };
+    let m = Menu { index: vec![], comptes, saisie: String::new(), lignes: vec![], choix: 0, haut: 0, ferme_a: std::time::Instant::now() - std::time::Duration::from_secs(1), grille: HWND::default(), pret: false };
     let h = creer(Forme { classe: "CoquilleMenu", titre: "Menu Coquille", ex: WS_EX_TOPMOST | WS_EX_TOOLWINDOW, style: WS_POPUP, cadre: cadre(0, 0, 520, 620), double_clic: false }, procedure, m);
     habiller(h);
+    if let Some(m) = etat::<Menu>(h) { m.grille = crate::grille::creer_grille(h); }
     indexer(h);
     h
 }

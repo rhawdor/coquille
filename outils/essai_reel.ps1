@@ -13,10 +13,15 @@ public class W {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   public static uint Devant() { uint p = 0; GetWindowThreadProcessId(GetForegroundWindow(), out p); return p; }
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   public static bool Visible(string c) { return IsWindowVisible(FindWindow(c, null)); }
   public static uint Proprio(string c) { uint p = 0; GetWindowThreadProcessId(FindWindow(c, null), out p); return p; }
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr GetProp(IntPtr h, string n);
+  [DllImport("shell32.dll", CharSet=CharSet.Unicode)] static extern int SHParseDisplayName(string n, IntPtr b, out IntPtr p, uint a, out uint r);
+  [DllImport("shell32.dll")] static extern int SHOpenFolderAndSelectItems(IntPtr p, uint n, IntPtr[] l, uint f);
+  public static int Montrer(string c) { IntPtr p; uint r; int e = SHParseDisplayName(c, IntPtr.Zero, out p, 0, out r); return e != 0 ? e : SHOpenFolderAndSelectItems(p, 0, null, 0); }
   public static void Touches(params byte[] k) { foreach (var x in k) keybd_event(x,0,0,UIntPtr.Zero); Array.Reverse(k); foreach (var x in k) keybd_event(x,0,2,UIntPtr.Zero); }
 }
 '@
@@ -49,10 +54,12 @@ $n.Icon = [System.Drawing.SystemIcons]::Shield; $n.Text = 'Essai de plateau'; $n
 $n.ShowBalloonTip(5000, 'Bonjour', 'Une notification classique, avec des accents : été.', 'Info')
 Start-Process notepad; Start-Sleep 3; Start-Process $Exe -ArgumentList '--fichiers', 'C:\Windows'
 Start-Sleep 4; Image '2-fenetres'
-# Dock : Applications, Fichiers, Bloc-notes (epingle), Terminal, Corbeille. Le Bloc-notes est donc au centre.
+# Dock : Applications, Fichiers, Bloc-notes (epingle), Terminal, Corbeille. Le Bloc-notes est donc au milieu des icones.
+$milieu = [int][W]::GetProp([W]::FindWindow('CoquilleDock', $null), 'CoquilleMilieu')
+function Cliquer($x, $y) { [void][W]::SetCursorPos($x - 3, $y); Start-Sleep -Milliseconds 200; [void][W]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 700; [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 1 }
 $ecran = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-[void][W]::SetCursorPos($ecran.Width / 2 - 30, $ecran.Height - 40); Start-Sleep -Milliseconds 300
-[void][W]::SetCursorPos($ecran.Width / 2, $ecran.Height - 40); Start-Sleep 1; Image '2a-dock'
+[void][W]::SetCursorPos($milieu - 30, $ecran.Height - 40); Start-Sleep -Milliseconds 300
+[void][W]::SetCursorPos($milieu, $ecran.Height - 40); Start-Sleep 1; Image '2a-dock'
 [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 1
 [void][W]::SetCursorPos($ecran.Width / 2, 300); Start-Sleep 1; Image '2b-clic'
 Write-Host "Devant : $((Get-Process -Id ([W]::Devant())).ProcessName)"
@@ -68,14 +75,43 @@ Verifier 'Echap referme la vue' (-not [W]::Visible('CoquilleApercu'))
 [W]::Touches(0x5B); Start-Sleep 2; Image '3-menu'
 [System.Windows.Forms.SendKeys]::SendWait('power'); Start-Sleep 1; Image '3b-recherche'
 [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1
-[void][W]::SetCursorPos(25, 14); [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 1; Image '3c-menu'
+[W]::Touches(0x5B, 0x41); Start-Sleep 1; Image '3c-centre'
+Verifier 'Win+A ouvre le centre de controle' ([W]::Visible('CoquilleCentre'))
 [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1
+Cliquer ($milieu - 112) ($ecran.Height - 40); Start-Sleep 2; Image '3d-applis'
+Verifier 'le Dock ouvre la grille des applis' ([W]::Visible('CoquilleGrille'))
+[System.Windows.Forms.SendKeys]::SendWait('note'); Start-Sleep 1; Image '3e-applis-recherche'
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep -Milliseconds 400; [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1
+Verifier 'Echap referme la grille' (-not [W]::Visible('CoquilleGrille'))
+Start-Process $Exe -ArgumentList '--reglages', 'programmes'; Start-Sleep 3; Image '3f-reglages'
+Start-Process $Exe -ArgumentList '--reglages', 'reseau'; Start-Sleep 2; Image '3g-reseau'
 
 $avant = @(Get-Process coquille).Count
 [W]::Touches(0x5B, 0x45)
 Verifier 'Win+E ouvre les fichiers' (Attendre 6 { @(Get-Process coquille).Count -gt $avant })
-Start-Process explorer.exe 'shell:RecycleBinFolder'; Start-Sleep 5; Image '4-corbeille'
-Verifier 'la corbeille ne reprend pas la barre' ((Barre) -eq 'coquille')
+# Personne ne doit voir l'Explorateur : chaque demande doit finir dans une fenetre de Coquille.
+function Fermer($c) { foreach ($i in 1..12) { $h = [W]::FindWindow($c, $null); if ($h -eq [IntPtr]::Zero) { return }; [void][W]::PostMessage($h, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep -Milliseconds 200 } }
+function Detour($nom, $classe, $titre, $action) {
+  Fermer 'CoquilleFichiers'; Fermer 'CoquilleReglages'
+  & $action
+  $vu = Attendre 12 { [W]::FindWindow($classe, $titre) -ne [IntPtr]::Zero }
+  $parti = Attendre 8 { [W]::FindWindow('CabinetWClass', $null) -eq [IntPtr]::Zero }
+  if (-not ($vu -and $parti)) { Write-Host "  notre fenetre : $vu, Explorateur ferme : $parti"; Get-CimInstance Win32_Process -Filter "Name='explorer.exe' or Name='coquille.exe'" | ForEach-Object { "    " + $_.CommandLine } | Write-Host }
+  Verifier "detour : $nom" ($vu -and $parti)
+}
+'x' | Set-Content "$env:TEMP\jete.txt"
+Add-Type -AssemblyName Microsoft.VisualBasic
+[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile("$env:TEMP\jete.txt", 'OnlyErrorDialogs', 'SendToRecycleBin')
+Detour 'corbeille' 'CoquilleFichiers' 'Corbeille' { Start-Process explorer.exe 'shell:RecycleBinFolder' }
+Start-Sleep 1; Image '4-corbeille'
+Detour 'dossier' 'CoquilleFichiers' 'System32' { Start-Process explorer.exe 'C:\Windows\System32' }
+Detour 'fichier a montrer' 'CoquilleFichiers' 'Windows' { Start-Process explorer.exe '/select,C:\Windows\win.ini' }
+Start-Sleep 1; Image '4b-choisi'
+Detour 'montrer dans le dossier, depuis une appli' 'CoquilleFichiers' 'Windows' { Write-Host "  code $([W]::Montrer('C:\Windows\win.ini'))" }
+Detour 'ouverture d''un dossier, depuis une appli' 'CoquilleFichiers' 'Fonts' { Start-Process 'C:\Windows\Fonts' }
+Detour 'panneau de configuration' 'CoquilleReglages' 'Réglages' { Start-Process control.exe }
+Detour 'programmes installes' 'CoquilleReglages' 'Réglages' { Start-Process appwiz.cpl }
+Verifier 'la barre reste a Coquille' ((Barre) -eq 'coquille')
 Start-Process 'ms-settings:' -ErrorAction SilentlyContinue; Start-Sleep 5; Image '5-parametres'
 Write-Host "Parametres ouverts : $([bool](Get-Process SystemSettings -ErrorAction SilentlyContinue))"
 

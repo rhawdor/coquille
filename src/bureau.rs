@@ -65,7 +65,7 @@ impl Bureau {
             unsafe { if SHParseDisplayName(ptr(&t), None, &mut p, 0, None).is_ok() { let i = coque::icone_pidl(p); windows::Win32::System::Com::CoTaskMemFree(Some(p as _)); i } else { 0 } }
         }, special: true };
         self.objets.push(special("Ce PC", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"));
-        self.objets.push(special("Corbeille", "::{645FF040-5081-101B-9F08-00AA002F954E}"));
+        self.objets.push(special("Corbeille", coque::CORBEILLE));
         let mut v: Vec<Objet> = vec![];
         for d in &self.dossiers {
             for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
@@ -93,8 +93,7 @@ fn case(h: HWND, n: usize) -> RECT {
 }
 fn ouvrir_objet(o: &Objet) {
     if o.special && o.nom == "Ce PC" { ouvrir_dossier(OsStr::new("")); }
-    // La corbeille est un dossier virtuel : seul l'explorateur d'origine sait l'afficher, dans une simple fenetre.
-    else if o.special { ouvrir("explorer.exe", "shell:RecycleBinFolder"); }
+    else if o.special { ouvrir_dossier(coque::CORBEILLE.as_ref()); }
     else if o.ouvrir.is_dir() { ouvrir_dossier(o.ouvrir.as_os_str()); }
     else { ouvrir(&o.ouvrir, ""); }
 }
@@ -136,7 +135,7 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                     Some(1) => { crate::fichiers::nouveau_dossier(&b.dossiers[0]); }
                     Some(2) => { let _ = PostMessageW(h, CHANGE, WPARAM(0), LPARAM(0)); }
                     Some(4) => choisir_fond(h),
-                    Some(5) => { ouvrir("desk.cpl", ""); }
+                    Some(5) => crate::centre::ouvrir_reglages("affichage"),
                     _ => {}
                 },
             }
@@ -165,7 +164,7 @@ fn refaire_fond(h: HWND, b: &mut Bureau) {
     b.fond = fond(h);
     redessiner(h);
 }
-fn choisir_fond(h: HWND) {
+pub fn choisir_fond(h: HWND) {
     use windows::Win32::System::Com::*;
     unsafe {
         let r: windows::core::Result<Vec<u16>> = (|| {

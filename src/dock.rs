@@ -17,12 +17,25 @@ const GAIN: f32 = 0.6;
 /// Hauteur gardee libre sous les fenetres agrandies.
 pub const RESERVE: i32 = 78;
 const CLE: &str = r"Software\Coquille";
-const CORBEILLE: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+use crate::coque::CORBEILLE;
+
+/// Notre fenetre de reglages a sa propre icone, a part de Fichiers.
+pub const REGLAGES: &str = "coquille:reglages";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Genre { Lanceur, Fichiers, Prog, Corbeille }
 struct App { genre: Genre, prog: String, nom: String, fenetres: Vec<isize>, appelle: bool }
+/// Ce qui s'affiche a droite des icones.
+#[derive(Clone, PartialEq, Default)]
+pub struct Etat { pub volume: Option<(u32, bool)>, pub batterie: Option<(u8, bool)>, pub en_ligne: bool, pub sans_fil: bool, pub plateau: bool, pub heure: String, pub date: String }
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Bloc { Plateau, Centre, Horloge }
+static ANCRES: [std::sync::atomic::AtomicI32; 2] = [std::sync::atomic::AtomicI32::new(0), std::sync::atomic::AtomicI32::new(0)];
+/// Bord droit du Dock, et milieu de la fleche des programmes en arriere-plan, en pixels d'ecran.
+pub fn ancre() -> i32 { ANCRES[0].load(std::sync::atomic::Ordering::Relaxed) }
+pub fn ancre_plateau() -> i32 { ANCRES[1].load(std::sync::atomic::Ordering::Relaxed) }
 struct Dock {
+    etat: Etat, bloc: Option<Bloc>,
     menu: HWND, apps: Vec<App>, taches: Vec<Tache>, active: isize, epingles: Vec<String>, images: HashMap<String, Option<Image>>,
     calque: Option<Calque>, souris: Option<f32>, derniere: f32, grossi: f32, sauts: HashMap<String, Instant>, anime: bool, suivi: bool,
 }
@@ -83,7 +96,7 @@ impl Dock {
         for t in &self.taches {
             let i = v.iter().position(|a| a.genre != Genre::Lanceur && pareil(&a.prog, &t.prog)).unwrap_or_else(|| {
                 // Sans chemin connu (applis du Store, programme protege), la fenetre fait foi.
-                let n = if Path::new(&t.prog).is_absolute() { nom(&t.prog) } else { t.titre.clone() };
+                let n = if t.prog == REGLAGES { "Réglages".into() } else if Path::new(&t.prog).is_absolute() { nom(&t.prog) } else { t.titre.clone() };
                 v.push(app(Genre::Prog, &t.prog, &n)); v.len() - 1
             });
             v[i].fenetres.push(t.h);
@@ -100,27 +113,46 @@ impl Dock {
         self.images.retain(|k, _| apps.iter().any(|a| a.prog == *k));
     }
     fn places(&self, e: f32) -> Vec<(f32, f32)> { disposer(self.apps.len(), TAILLE * e, ECART * e, self.derniere, self.grossi) }
-    fn sous(&self, h: HWND, l: LPARAM) -> Option<usize> {
-        let c = self.calque.as_ref()?;
-        let x = point(l).0 as f32 - c.l as f32 / 2.0;
-        let e = echelle(h);
+    /// Trop d'icones : tout retrecit plutot que de deborder.
+    fn echelle(&self) -> f32 {
+        let e = unsafe { GetDpiForSystem() as f32 / 96.0 };
+        e.min((barre::ecran().right as f32 - 40.0) / (self.apps.len() as f32 * (TAILLE + ECART) + 180.0 + self.largeur()))
+    }
+    fn blocs(&self) -> Vec<(Bloc, f32)> {
+        let mut v = vec![];
+        if self.etat.plateau { v.push((Bloc::Plateau, 30.0)); }
+        v.push((Bloc::Centre, 38.0 + if self.etat.volume.is_some() { 24.0 } else { 0.0 } + if self.etat.batterie.is_some() { 44.0 } else { 0.0 }));
+        v.push((Bloc::Horloge, 84.0));
+        v
+    }
+    fn largeur(&self) -> f32 { self.blocs().iter().map(|b| b.1).sum::<f32>() + 10.0 }
+    /// Le milieu des icones, dans le calque : elles laissent la place aux blocs de droite.
+    fn milieu(&self, e: f32) -> f32 { self.calque.as_ref().map_or(0.0, |c| c.l as f32 / 2.0) - self.largeur() * e / 2.0 }
+    fn bloc_sous(&self, x: f32) -> Option<Bloc> {
+        let e = self.echelle();
+        let z = *self.places(e).last()?;
+        let mut g = self.milieu(e) + z.0 + (z.1 + ECART * e) / 2.0;
+        if x < g { return None; }
+        g += 5.0 * e;
+        self.blocs().into_iter().find(|(_, l)| { g += l * e; x < g }).map(|b| b.0)
+    }
+    fn sous(&self, l: LPARAM) -> Option<usize> {
+        let e = self.echelle();
+        let x = point(l).0 as f32 - self.milieu(e);
         self.places(e).iter().position(|(m, t)| (x - m).abs() <= (t + ECART * e) / 2.0)
     }
     fn dessiner(&mut self, h: HWND) {
-        let e = echelle(h);
+        let e = self.echelle();
         let ecr = barre::ecran();
-        let n = self.apps.len() as f32;
-        // Trop d'icones : tout retrecit plutot que de deborder.
-        let e = e.min((ecr.right as f32 - 40.0) / (n * (TAILLE + ECART) + 180.0));
-        let l = ((n * (TAILLE + ECART) + 180.0) * e) as i32;
+        let l = ((self.apps.len() as f32 * (TAILLE + ECART) + 180.0 + self.largeur()) * e) as i32;
         let ht = (150.0 * e) as i32;
         if self.calque.as_ref().map(|c| (c.l, c.h)) != Some((l, ht)) { self.calque = Calque::neuf(l, ht); }
         let Some(c) = &self.calque else { return };
         let p = self.places(e);
         let (Some(a), Some(z)) = (p.first(), p.last()) else { return };
         c.vider();
-        let (mx, bas) = (l as f32 / 2.0, ht as f32 - 6.0 * e);
-        let (g, d) = (mx + a.0 - a.1 / 2.0 - 10.0 * e, mx + z.0 + z.1 / 2.0 + 10.0 * e);
+        let (mx, bas) = (self.milieu(e), ht as f32 - 6.0 * e);
+        let (g, d) = (mx + a.0 - a.1 / 2.0 - 10.0 * e, mx + z.0 + (z.1 + ECART * e) / 2.0 + self.largeur() * e);
         let plaque = (g, bas - 68.0 * e, d - g, 67.0 * e);
         c.carre(plaque, 18.0 * e, 0xC8404046, 0xD02A2A2E);
         c.bord(plaque, 18.0 * e, 0x38FFFFFF, 1.0);
@@ -134,14 +166,43 @@ impl Dock {
             if !app.fenetres.is_empty() { c.rond(mx + m, bas - 6.0 * e, 4.0 * e, if app.appelle { 0xFFFF9F0A } else { 0xE0F2F2F7 }); }
             if survol == Some(i) && self.grossi > 0.6 { c.etiquette(&app.nom, mx + m, y - 6.0 * e, 13.0 * e); }
         }
-        c.montrer(h, (ecr.right - l) / 2, ecr.bottom - ht);
+        let (gauche, mut x) = ((ecr.right - l) / 2, mx + z.0 + (z.1 + ECART * e) / 2.0);
+        c.carre((x, bas - 56.0 * e, 1.0, 42.0 * e), 0.5, 0x50FFFFFF, 0x50FFFFFF);
+        x += 5.0 * e;
+        for (q, lb) in self.blocs() {
+            let r = (x, bas - 58.0 * e, lb * e, 47.0 * e);
+            if self.bloc == Some(q) { c.carre((r.0 + e, r.1, r.2 - 2.0 * e, r.3), 11.0 * e, 0x2CFFFFFF, 0x2CFFFFFF); }
+            let s = &self.etat;
+            match q {
+                Bloc::Plateau => { c.symbole(HAUT, r, 12.0 * e, BLANC); ANCRES[1].store(gauche + (r.0 + r.2 / 2.0) as i32, std::sync::atomic::Ordering::Relaxed); }
+                Bloc::Centre => {
+                    let mut k = r.0 + 7.0 * e;
+                    c.symbole(if s.sans_fil { WIFI } else { CABLE }, (k, r.1, 24.0 * e, r.3), 15.0 * e, if s.en_ligne { BLANC } else { 0xFFE0A050 });
+                    k += 24.0 * e;
+                    // Haut-parleur avec zero a trois ondes, selon le volume.
+                    if let Some((v, m)) = s.volume { c.symbole(if m { MUET } else { ONDES[(v as usize + 33) / 34] }, (k, r.1, 24.0 * e, r.3), 15.0 * e, if m { 0xFFE0A050 } else { BLANC }); k += 24.0 * e; }
+                    if let Some((p, sec)) = s.batterie { c.ecrire(&format!("{p} %"), (k, r.1, 46.0 * e, r.3), 12.0 * e, false, if sec { 0xFF7BD88F } else if p < 20 { 0xFFE0A050 } else { BLANC }, Sens::Centre); }
+                }
+                Bloc::Horloge => {
+                    c.ecrire(&s.heure, (r.0, r.1 + 4.0 * e, r.2, 22.0 * e), 16.0 * e, true, BLANC, Sens::Centre);
+                    c.ecrire(&s.date, (r.0, r.1 + 25.0 * e, r.2, 16.0 * e), 11.0 * e, false, 0xFFC8C8D0, Sens::Centre);
+                }
+            }
+            let info = match q { Bloc::Plateau => "Applications en arrière-plan", Bloc::Centre => "Centre de contrôle", Bloc::Horloge => "" };
+            if self.bloc == Some(q) && !info.is_empty() { c.etiquette(info, r.0 + r.2 / 2.0, r.1 - 14.0 * e, 13.0 * e); }
+            x += r.2;
+        }
+        ANCRES[0].store(gauche + d as i32, std::sync::atomic::Ordering::Relaxed);
+        // Pour les essais : ou se trouvent les icones, en pixels d'ecran.
+        unsafe { let _ = SetPropW(h, windows::core::w!("CoquilleMilieu"), HANDLE((gauche + mx as i32) as isize as *mut _)); }
+        c.montrer(h, gauche, ecr.bottom - ht);
     }
     fn animer(&mut self, h: HWND) { if !self.anime { self.anime = true; unsafe { SetTimer(h, 1, 15, None); } } }
     fn lancer(&mut self, h: HWND, n: usize) {
         let Some(a) = self.apps.get(n) else { return };
         match a.genre {
             Genre::Lanceur => return menu::tout_montrer(self.menu),
-            Genre::Corbeille => { ouvrir("explorer.exe", "shell:RecycleBinFolder"); }
+            Genre::Corbeille => { ouvrir_dossier(CORBEILLE.as_ref()); }
             _ if a.fenetres.is_empty() => { if a.genre == Genre::Fichiers { ouvrir_dossier("".as_ref()); } else { ouvrir(&a.prog, ""); } }
             _ => unsafe {
                 let ici = a.fenetres.iter().position(|f| *f == self.active && !IsIconic(HWND(*f as *mut _)).as_bool());
@@ -167,7 +228,7 @@ impl Dock {
                 let mut l: Vec<String> = fen.iter().map(|f| self.taches.iter().find(|t| t.h == *f).map_or("…".into(), |t| t.titre.replace('&', "&&"))).collect();
                 let nf = l.len();
                 if nf > 0 { l.push(String::new()); }
-                l.push("Nouvelle fenêtre".into());
+                l.push(if prog == REGLAGES { "Ouvrir les réglages" } else { "Nouvelle fenêtre" }.into());
                 let garde = self.epingles.iter().any(|p| p.eq_ignore_ascii_case(&prog));
                 let ici = l.len();
                 if genre == Genre::Prog && Path::new(&prog).is_absolute() { l.push(if garde { "Retirer du Dock".into() } else { "Garder dans le Dock".into() }); }
@@ -176,7 +237,7 @@ impl Dock {
                 let v: Vec<&str> = l.iter().map(|s| s.as_str()).collect();
                 match menu(h, &v) {
                     Some(i) if i < nf => barre::activer(HWND(fen[i] as *mut _)),
-                    Some(i) if i + 1 == ici => { if genre == Genre::Fichiers { ouvrir_dossier("".as_ref()); } else { ouvrir(&prog, ""); } }
+                    Some(i) if i + 1 == ici => { if genre == Genre::Fichiers { ouvrir_dossier("".as_ref()); } else if prog == REGLAGES { crate::centre::ouvrir_reglages("affichage"); } else { ouvrir(&prog, ""); } }
                     Some(i) if i == fermer => for f in fen { unsafe { let _ = PostMessageW(HWND(f as *mut _), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)); } },
                     Some(i) if i == ici => {
                         if garde { self.epingles.retain(|p| !p.eq_ignore_ascii_case(&prog)); } else { self.epingles.push(prog); }
@@ -190,7 +251,6 @@ impl Dock {
     }
 }
 fn menu(h: HWND, l: &[&str]) -> Option<usize> { crate::commun::menu(h, l) }
-fn echelle(_: HWND) -> f32 { unsafe { GetDpiForSystem() as f32 / 96.0 } }
 fn image_de(prog: &str, secours: isize) -> Option<Image> {
     unsafe {
         // Demander 96 pixels au fichier lui-meme : l'icone reste nette une fois grossie.
@@ -207,6 +267,11 @@ fn dessin(c: &Calque, a: &App, i: Option<&Image>, x: f32, y: f32, t: f32) {
     let u = t / 48.0;
     let r = |dx: f32, dy: f32, l: f32, h: f32| (x + dx * u, y + dy * u, l * u, h * u);
     match a.genre {
+        Genre::Prog if a.prog == REGLAGES => {
+            let haut = y;
+            c.carre(r(2.0, 2.0, 44.0, 44.0), 11.0 * u, 0xFFB4B8C4, 0xFF6C7080);
+            for (k, p) in [30.0, 16.0, 25.0].into_iter().enumerate() { let y = 13.0 + k as f32 * 11.0; c.carre(r(10.0, y - 1.5, 28.0, 3.0), 1.5 * u, 0xD0FFFFFF, 0xD0FFFFFF); c.rond(x + p * u, haut + y * u, 8.0 * u, 0xFFFFFFFF); }
+        }
         Genre::Prog => if let Some(i) = i { c.image(i, x, y, t); } else { c.carre(r(3.0, 3.0, 42.0, 42.0), 10.0 * u, 0xFF6E6E78, 0xFF4A4A52); },
         Genre::Lanceur => {
             c.carre(r(2.0, 2.0, 44.0, 44.0), 11.0 * u, 0xFF5A5F73, 0xFF343747);
@@ -231,14 +296,19 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
             if !d.suivi { let mut s = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 }; d.suivi = TrackMouseEvent(&mut s).is_ok(); }
-            let Some(c) = &d.calque else { return LRESULT(0) };
-            let x = point(l).0 as f32 - c.l as f32 / 2.0;
+            let b = d.bloc_sous(point(l).0 as f32);
+            if b.is_some() {
+                if b != d.bloc || d.souris.is_some() { d.bloc = b; d.souris = None; d.animer(h); }
+                return LRESULT(0);
+            }
+            d.bloc = None;
+            let x = point(l).0 as f32 - d.milieu(d.echelle());
             // Windows renvoie des mouvements immobiles quand la fenetre se redessine : les suivre ferait tourner a vide.
             if d.souris == Some(x) { return LRESULT(0); }
             d.souris = Some(x); d.derniere = x;
             if d.grossi < 1.0 { d.animer(h); } else { d.dessiner(h); }
         }
-        WM_MOUSELEAVE => { d.suivi = false; d.souris = None; d.animer(h); }
+        WM_MOUSELEAVE => { d.suivi = false; d.souris = None; d.bloc = None; d.animer(h); }
         WM_TIMER => {
             let but = if d.souris.is_some() { 1.0 } else { 0.0 };
             d.grossi += (but - d.grossi) * 0.3;
@@ -247,9 +317,16 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             if d.grossi == but && d.sauts.is_empty() { d.anime = false; let _ = KillTimer(h, 1); }
             d.dessiner(h);
         }
-        WM_LBUTTONUP => if let Some(n) = d.sous(h, l) { d.lancer(h, n); },
-        WM_MBUTTONUP => if let Some(a) = d.sous(h, l).and_then(|n| d.apps.get(n)) { match a.genre { Genre::Fichiers => ouvrir_dossier("".as_ref()), Genre::Prog => { ouvrir(&a.prog, ""); } _ => {} } },
-        WM_RBUTTONUP => if let Some(n) = d.sous(h, l) { d.clic_droit(h, n); },
+        WM_LBUTTONUP if d.bloc_sous(point(l).0 as f32).is_some() => { let _ = PostMessageW(barre::poignee(), if d.bloc_sous(point(l).0 as f32) == Some(Bloc::Plateau) { barre::POCHES } else { crate::session::CENTRE }, WPARAM(0), LPARAM(0)); }
+        WM_RBUTTONUP if d.bloc_sous(point(l).0 as f32).is_some() => match d.bloc_sous(point(l).0 as f32) {
+            Some(Bloc::Horloge) => if menu(h, &["Régler la date et l’heure"]).is_some() { ouvrir("timedate.cpl", ""); },
+            Some(Bloc::Centre) => match menu(h, &["Réglages…", "Réglages du son…", "Gestionnaire des tâches", "", "Revenir à l’interface Windows"]) { Some(0) => crate::centre::ouvrir_reglages("affichage"), Some(1) => crate::centre::ouvrir_reglages("son"), Some(2) => { ouvrir("taskmgr.exe", ""); } Some(4) => crate::session::revenir(h), _ => {} },
+            _ => {}
+        },
+        WM_MOUSEWHEEL if d.bloc == Some(Bloc::Centre) => { crate::systeme::changer_volume(if (w.0 >> 16) as i16 > 0 { 2 } else { -2 }); d.etat.volume = crate::systeme::volume(); d.dessiner(h); }
+        WM_LBUTTONUP => if let Some(n) = d.sous(l) { d.lancer(h, n); },
+        WM_MBUTTONUP => if let Some(a) = d.sous(l).and_then(|n| d.apps.get(n)) { match a.genre { Genre::Fichiers => ouvrir_dossier("".as_ref()), Genre::Prog => { ouvrir(&a.prog, ""); } _ => {} } },
+        WM_RBUTTONUP => if let Some(n) = d.sous(l) { d.clic_droit(h, n); },
         crate::session::NUMERO => { let n = w.0 + 1; if n + 1 < d.apps.len() { d.lancer(h, n); } }
         WM_DISPLAYCHANGE => { d.calque = None; d.dessiner(h); }
         WM_CLOSE => {}
@@ -257,7 +334,11 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     }
     LRESULT(0)
 }
-/// La barre du haut tient la liste des fenetres et nous la passe quand elle change.
+pub fn recevoir_etat(h: HWND, e: Etat) {
+    let Some(d) = etat::<Dock>(h) else { return };
+    if d.etat != e { d.etat = e; d.dessiner(h); }
+}
+/// La barre tient la liste des fenetres et nous la passe quand elle change.
 pub fn recevoir(h: HWND, taches: &[Tache], active: isize) {
     let Some(d) = etat::<Dock>(h) else { return };
     d.active = active;
@@ -268,7 +349,7 @@ pub fn recevoir(h: HWND, taches: &[Tache], active: isize) {
 pub fn creer_dock(menu: HWND) -> HWND {
     demarrer();
     let epingles = match reg_lire(HKEY_CURRENT_USER, CLE, "Dock") { Some(s) => s.split('|').filter(|p| !p.is_empty()).map(String::from).collect(), None => navigateur().into_iter().collect() };
-    let d = Dock { menu, apps: vec![], taches: vec![], active: 0, epingles, images: HashMap::new(), calque: None, souris: None, derniere: 0.0, grossi: 0.0, sauts: HashMap::new(), anime: false, suivi: false };
+    let d = Dock { etat: Etat::default(), bloc: None, menu, apps: vec![], taches: vec![], active: 0, epingles, images: HashMap::new(), calque: None, souris: None, derniere: 0.0, grossi: 0.0, sauts: HashMap::new(), anime: false, suivi: false };
     let h = creer(Forme { classe: "CoquilleDock", titre: "", ex: WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, style: WS_POPUP, cadre: RECT { right: 10, bottom: 10, ..Default::default() }, double_clic: false }, procedure, d);
     unsafe { let _ = ShowWindow(h, SW_SHOWNOACTIVATE); }
     h

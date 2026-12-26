@@ -34,6 +34,85 @@ pub fn dossier_connu(id: &windows::core::GUID) -> Option<PathBuf> {
     }
 }
 
+pub type Pixels = (Vec<u32>, i32, i32);
+/// Grande icone, ou apercu du contenu pour une photo ou une video. Peut etre lent : a appeler d'un fil a part.
+pub fn vignette(chemin: &std::ffi::OsStr, t: i32, icone: bool) -> Option<Pixels> {
+    use windows::Win32::Graphics::Gdi::*;
+    let c = large(chemin);
+    unsafe {
+        let f: IShellItemImageFactory = SHCreateItemFromParsingName(ptr(&c), None).ok()?;
+        let b = f.GetImage(SIZE { cx: t, cy: t }, if icone { SIIGBF_ICONONLY } else { SIIGBF_RESIZETOFIT }).ok()?;
+        let mut i = BITMAP::default();
+        GetObjectW(b, std::mem::size_of::<BITMAP>() as i32, Some(&mut i as *mut _ as _));
+        let (l, h) = (i.bmWidth, i.bmHeight.abs());
+        let mut px = vec![0u32; (l * h).max(0) as usize];
+        let mut e = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: l, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        let dc = CreateCompatibleDC(None);
+        let n = GetDIBits(dc, b, 0, h as u32, Some(px.as_mut_ptr() as _), &mut e, DIB_RGB_COLORS);
+        let _ = DeleteDC(dc); let _ = DeleteObject(b);
+        if px.iter().all(|p| *p == 0) { return None; }
+        // Certains apercus n'ont pas de transparence du tout : sans cela, ils seraient invisibles.
+        if px.iter().all(|p| p >> 24 == 0) { for p in &mut px { *p |= 0xFF00_0000; } }
+        (n > 0).then_some((px, l, h))
+    }
+}
+
+// ---- corbeille ----
+/// La corbeille est un dossier virtuel, reparti sur tous les disques : seul le Shell sait la lire.
+pub const CORBEILLE: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+pub struct Jete { pub nom: String, pub chemin: PathBuf, pub origine: String, pub taille: u64, pub date: u64 }
+fn jetes(mut f: impl FnMut(&IShellItem, PathBuf)) -> windows::core::Result<()> {
+    unsafe {
+        let d: IShellItem = SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)?;
+        let l: IEnumShellItems = d.BindToHandler(None, &BHID_EnumItems)?;
+        loop {
+            let mut un = [None];
+            let mut n = 0;
+            if l.Next(&mut un, Some(&mut n)).is_err() || n == 0 { return Ok(()); }
+            let Some(i) = un[0].take() else { return Ok(()) };
+            if let Ok(p) = i.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) { let c = PathBuf::from(p.to_string().unwrap_or_default()); CoTaskMemFree(Some(p.0 as _)); f(&i, c); }
+        }
+    }
+}
+pub fn lire_corbeille() -> windows::core::Result<Vec<Jete>> {
+    use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+    const DEPLACE: windows::core::GUID = windows::core::GUID::from_u128(0x9b174b33_40ff_11d2_a27e_00c04fc30871);
+    const TAILLE: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac), pid: 12 };
+    let mut v = vec![];
+    jetes(|i, chemin| unsafe {
+        let texte = |p: windows::core::PWSTR| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s };
+        let mut nom = i.GetDisplayName(SIGDN_NORMALDISPLAY).map(texte).unwrap_or_default();
+        // Windows peut cacher les extensions ; le nom de stockage, lui, les garde.
+        if let Some(x) = chemin.extension().map(|x| format!(".{}", x.to_string_lossy())) { if !nom.to_lowercase().ends_with(&x.to_lowercase()) { nom += &x; } }
+        let k = i.cast::<IShellItem2>().ok();
+        let k = k.as_ref();
+        let origine = k.and_then(|k| k.GetString(&PROPERTYKEY { fmtid: DEPLACE, pid: 2 }).ok()).map(texte).unwrap_or_default();
+        let date = k.and_then(|k| k.GetFileTime(&PROPERTYKEY { fmtid: DEPLACE, pid: 3 }).ok()).map_or(0, |d| (d.dwHighDateTime as u64) << 32 | d.dwLowDateTime as u64);
+        let taille = k.and_then(|k| k.GetUInt64(&TAILLE).ok()).unwrap_or(0);
+        v.push(Jete { nom, chemin, origine, taille, date });
+    })?;
+    Ok(v)
+}
+/// Remet a leur place (ou detruit) des elements de la corbeille, avec les fenetres de Windows si besoin. Bloquant.
+pub fn agir_corbeille(chemins: &[PathBuf], restaurer: bool, h: HWND) -> windows::core::Result<()> {
+    let mut r = Ok(());
+    jetes(|i, c| {
+        if !chemins.contains(&c) { return; }
+        let un = || -> windows::core::Result<()> { unsafe {
+            let m: IContextMenu = i.BindToHandler(None, &BHID_SFUIObject)?;
+            let p = CreatePopupMenu()?;
+            let _ = m.QueryContextMenu(p, 0, 1, 0x7fff, CMF_NORMAL);
+            // 0x100 : ne rendre la main qu'une fois le travail fini.
+            let k = CMINVOKECOMMANDINFO { cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32, fMask: 0x100, hwnd: h, lpVerb: if restaurer { windows::core::s!("undelete") } else { windows::core::s!("delete") }, nShow: SW_SHOWNORMAL.0, ..Default::default() };
+            let x = m.InvokeCommand(&k);
+            let _ = DestroyMenu(p);
+            x
+        } };
+        if let Err(e) = un() { r = Err(e); }
+    })?;
+    r
+}
+
 // ---- clic droit natif ----
 thread_local! { static ACTIF: RefCell<Option<IContextMenu2>> = const { RefCell::new(None) }; }
 
@@ -103,9 +182,13 @@ pub enum Operation {
     Corbeille(Vec<PathBuf>),
     Detruire(Vec<PathBuf>),
     Renommer(PathBuf, String),
+    Restaurer(Vec<PathBuf>),
+    /// Detruire ce qui est deja dans la corbeille.
+    Oublier(Vec<PathBuf>),
 }
 /// Execute avec les fenetres de progression et de conflit de Windows. Bloquant.
 pub fn executer(op: &Operation, proprio: HWND, muet: bool) -> windows::core::Result<()> {
+    match op { Operation::Restaurer(v) => return agir_corbeille(v, true, proprio), Operation::Oublier(v) => return agir_corbeille(v, false, proprio), _ => {} }
     unsafe {
         let o: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
         let element = |p: &Path| -> windows::core::Result<IShellItem> { let t = large(p); SHCreateItemFromParsingName(ptr(&t), None) };
@@ -125,6 +208,7 @@ pub fn executer(op: &Operation, proprio: HWND, muet: bool) -> windows::core::Res
             Operation::Copier(s, d) => { let d = element(d)?; for p in s { o.CopyItem(&element(p)?, &d, None, None)?; } }
             Operation::Deplacer(s, d) => { let d = element(d)?; for p in s { o.MoveItem(&element(p)?, &d, None, None)?; } }
             Operation::Corbeille(s) | Operation::Detruire(s) => for p in s { o.DeleteItem(&element(p)?, None)?; },
+            Operation::Restaurer(_) | Operation::Oublier(_) => {}
             Operation::Renommer(p, n) => { let n = large(n); o.RenameItem(&element(p)?, ptr(&n), None)?; }
         }
         o.PerformOperations()
@@ -186,6 +270,11 @@ mod tests {
         assert!(v.exists() && !a.exists());
         executer(&Operation::Corbeille(vec![v.clone()]), nul, true).unwrap();
         assert!(!v.exists());
+        let trouver = || lire_corbeille().unwrap().into_iter().find(|j| j.nom == "hiver.txt" && j.origine.contains(&format!("coquille-essai-{}", std::process::id())));
+        let j = trouver().expect("dans la corbeille");
+        assert!(j.date > 0 && j.taille == 1, "{} {}", j.date, j.taille);
+        executer(&Operation::Restaurer(vec![j.chemin]), nul, true).unwrap();
+        assert!(v.exists() && trouver().is_none());
         executer(&Operation::Detruire(vec![d.clone()]), nul, true).unwrap();
         assert!(!d.exists());
         std::fs::remove_dir_all(&b).unwrap();

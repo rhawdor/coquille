@@ -1,9 +1,10 @@
 #![cfg(windows)]
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 //! Coquille : l'interface de Windows, en plus leger. Voir LISEZMOI.md.
-mod accueil; mod apercu; mod avis; mod barre; mod bureau; mod calcul; mod commun; mod coque; mod dessin; mod dock; mod fichiers; mod lisse;
-mod menu; mod plateau; mod saisie; mod session; mod systeme; mod wifi;
+mod accueil; mod apercu; mod avis; mod barre; mod bureau; mod calcul; mod centre; mod commun; mod coque; mod dessin; mod detour; mod dock; mod ecran; mod fichiers; mod grille; mod lisse;
+mod menu; mod plateau; mod poches; mod reglages; mod saisie; mod session; mod systeme; mod wifi;
 
+use commun::menus_sombres;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
@@ -36,12 +37,14 @@ fn menu_seul(p: PathBuf) {
 }
 fn main() {
     unsafe { let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
+    menus_sombres();
     let a: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let a_option = |s: &str| a.iter().any(|x| x == s);
     match a.first().and_then(|s| s.to_str()) {
         Some("--garde") => session::garder(a_option("--essai")),
         Some("--session") => session::session(a_option("--demarrage")),
-        Some("--fichiers") => fichiers::fenetre(a.get(1).map(PathBuf::from)),
+        Some("--fichiers") => fichiers::fenetre(a.get(1).map(PathBuf::from), a_option("--choisir")),
+        Some("--reglages") => reglages::fenetre(a.get(1).and_then(|p| p.to_str()).unwrap_or("affichage")),
         Some("--menu") => if let Some(p) = a.get(1) { menu_seul(p.into()) },
         Some("--installer") => std::process::exit(systeme::installer().is_err() as i32),
         Some("--desinstaller") => systeme::desinstaller(),

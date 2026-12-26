@@ -26,6 +26,7 @@ pub fn moi() -> PathBuf {
 
 /// Ouvre un fichier, un dossier, un programme ou une adresse.
 pub fn ouvrir(fichier: impl AsRef<OsStr>, args: &str) -> bool {
+    if let Some(v) = crate::detour::traduire(std::path::Path::new(fichier.as_ref()), args) { v.aller(); return true; }
     let (f, a) = (large(fichier), large(args));
     let r = unsafe { ShellExecuteW(None, PCWSTR::null(), ptr(&f), ptr(&a), PCWSTR::null(), SW_SHOWNORMAL) };
     r.0 as isize > 32
@@ -165,4 +166,61 @@ pub fn menu_a(h: HWND, lignes: &[&str], ou: Option<(i32, i32)>) -> Option<usize>
 pub fn message(h: HWND, texte: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     let t = large(texte);
     unsafe { MessageBoxW(h, ptr(&t), w!("Coquille"), style) }
+}
+
+/// Fenetre sans barre de titre Windows : tout le cadre est a nous. `libre` dit ou l'on peut la saisir.
+pub fn sans_titre(h: HWND, m: u32, w: WPARAM, l: LPARAM, libre: impl Fn(i32, i32) -> bool) -> Option<LRESULT> {
+    unsafe {
+        match m {
+            WM_NCCALCSIZE if w.0 != 0 => {
+                if IsZoomed(h).as_bool() {
+                    // Agrandie, une fenetre deborde de la taille de son ancienne bordure.
+                    let b = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+                    let r = &mut (*(l.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0];
+                    r.left += b; r.top += b; r.right -= b; r.bottom -= b;
+                }
+                Some(LRESULT(0))
+            }
+            WM_NCHITTEST => {
+                let (x, y) = point(l);
+                let mut p = POINT { x, y };
+                let mut r = RECT::default();
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(h, &mut p);
+                let _ = GetClientRect(h, &mut r);
+                let b = ech(h, 5);
+                if !IsZoomed(h).as_bool() {
+                    let c = match (p.y < b, p.y >= r.bottom - b, p.x < b, p.x >= r.right - b) { (true, _, true, _) => HTTOPLEFT, (true, _, _, true) => HTTOPRIGHT, (_, true, true, _) => HTBOTTOMLEFT, (_, true, _, true) => HTBOTTOMRIGHT, (true, ..) => HTTOP, (_, true, ..) => HTBOTTOM, (_, _, true, _) => HTLEFT, (_, _, _, true) => HTRIGHT, _ => 0 };
+                    if c != 0 { return Some(LRESULT(c as isize)); }
+                }
+                Some(LRESULT(if libre(p.x, p.y) { HTCAPTION } else { HTCLIENT } as isize))
+            }
+            _ => None,
+        }
+    }
+}
+/// Place une fenetre sans titre entre la barre et le Dock, decalee pour ne pas couvrir la precedente.
+pub fn centrer(h: HWND, l: i32, ht: i32) {
+    unsafe {
+        let mut t = RECT::default();
+        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut t as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        let (l, ht) = (ech(h, l).min(t.right - t.left - 20), ech(h, ht).min(t.bottom - t.top - 20));
+        let d = (std::process::id() / 4 % 5) as i32 * ech(h, 14);
+        let _ = SetWindowPos(h, None, ((t.left + t.right - l) / 2 + d).min(t.right - l), ((t.top + t.bottom - ht) / 2 + d).min(t.bottom - ht), l, ht, SWP_NOZORDER | SWP_FRAMECHANGED);
+        crate::dessin::habiller(h);
+        // Un pixel de cadre suffit pour garder l'ombre de Windows.
+        let _ = windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea(h, &windows::Win32::UI::Controls::MARGINS { cyTopHeight: 1, ..Default::default() });
+    }
+}
+/// Menus sombres. Fonctions sans nom de uxtheme, celles qu'utilise explorer ; sans elles, les menus restent clairs.
+pub fn menus_sombres() {
+    use windows::Win32::System::LibraryLoader::*;
+    unsafe {
+        let Ok(m) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+        let f = |n: usize| GetProcAddress(m, windows::core::PCSTR(n as *const u8));
+        if let (Some(mode), Some(vider)) = (f(135), f(136)) {
+            let mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(mode);
+            let vider: unsafe extern "system" fn() = std::mem::transmute(vider);
+            mode(2); vider();
+        }
+    }
 }

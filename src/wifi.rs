@@ -15,7 +15,14 @@ impl Client {
 }
 impl Drop for Client { fn drop(&mut self) { unsafe { WlanCloseHandle(self.0, None); } } }
 
+/// Y a-t-il une carte Wi-Fi ?
+pub fn presente() -> bool {
+    let Some(c) = Client::ouvrir() else { return false };
+    let mut l = std::ptr::null_mut();
+    unsafe { let r = WlanEnumInterfaces(c.0, None, &mut l) == 0 && !l.is_null() && (*l).dwNumberOfItems > 0; if !l.is_null() { WlanFreeMemory(l as _); } r }
+}
 pub fn reseaux() -> Vec<Reseau> {
+    if crate::systeme::demo() { return [("Maison", 88, true, true), ("Freebox-4521", 61, true, false), ("Gare gratuit", 34, false, false)].map(|(n, force, protege, connecte)| Reseau { nom: n.into(), force, protege, connecte, profil: String::new(), carte: Default::default() }).into(); }
     let mut r: Vec<Reseau> = vec![];
     let Some(c) = Client::ouvrir() else { return r };
     unsafe {

@@ -1,11 +1,12 @@
 //! Le gestionnaire de fichiers. Chaque fenetre est un processus : si une extension tierce plante, elle seule tombe.
-use crate::{commun::*, coque::{self, Operation}, dessin::*, menu::simplifier};
+use crate::{commun::*, coque::{self, Operation, CORBEILLE}, dessin::{cadre, police, redessiner}, lisse::*, menu::simplifier};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+use std::sync::{atomic::{AtomicUsize, Ordering}, mpsc::Sender, Arc};
 use windows::core::w;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::{Com::*, DataExchange::*, Memory::*, Ole::*, Time::*};
 use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
@@ -17,14 +18,18 @@ const LU: u32 = WM_APP + 1;
 const CHANGE: u32 = WM_APP + 2;
 const VALIDER: u32 = WM_APP + 3;
 const ANNULER: u32 = WM_APP + 4;
-const COTE: i32 = 190;
-const ENTETE: i32 = 112;
-const RANG: i32 = 28;
-const PIED: i32 = 26;
-const FEUX: i32 = 84;
+const IMAGE: u32 = WM_APP + 5;
+const COTE: i32 = 200;
+const OUTILS: i32 = 52;
+const RANG: i32 = 30;
+const PIED: i32 = 28;
+/// Vue en icones : largeur et hauteur d'une case, cote de l'icone.
+const CASE: (i32, i32) = (124, 128);
+const ICONE: i32 = 64;
+const CLE: &str = r"Software\Coquille";
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Fiche { pub nom: String, pub chemin: PathBuf, pub dossier: bool, pub taille: u64, pub date: u64, pub cache: bool }
+pub struct Fiche { pub nom: String, pub chemin: PathBuf, pub dossier: bool, pub taille: u64, pub date: u64, pub cache: bool, pub origine: String }
 struct Lecture { jeton: usize, fiches: Result<Vec<Fiche>, String> }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Tri { Nom, Date, Taille }
@@ -32,12 +37,15 @@ pub enum Tri { Nom, Date, Taille }
 struct Onglet { chemin: PathBuf, avant: Vec<PathBuf>, apres: Vec<PathBuf>, fiches: Vec<Fiche>, vues: Vec<usize>, choisies: HashSet<PathBuf>, curseur: usize, ancre: usize, haut: usize, filtre: String, erreur: String, charge: bool, viser: Option<PathBuf> }
 #[derive(Clone, Copy, PartialEq)]
 enum Champ { Chemin, Nom }
+/// Une entree de la colonne de gauche. `titre` ouvre une rubrique.
+struct Cote { nom: String, chemin: PathBuf, symbole: &'static str, titre: Option<&'static str> }
+struct Demande { cle: String, chemin: PathBuf, taille: i32, icone: bool }
 struct Fenetre {
     onglets: Vec<Onglet>, actif: usize, tri: (Tri, bool), caches: bool, jeton: usize, veille: Arc<AtomicUsize>,
-    cotes: Vec<(String, PathBuf)>, icones: HashMap<String, isize>, champ: HWND, genre: Option<Champ>, survol: Option<Cible>, glisse: Option<(i32, i32)>, a_reduire: Option<usize>, suivi: bool,
+    cotes: Vec<Cote>, icones: HashMap<String, Option<Image>>, grandes: HashMap<String, Option<Image>>, demandes: Sender<Demande>, calque: Option<Calque>, vue_icones: bool, champ: HWND, genre: Option<Champ>, survol: Option<Cible>, glisse: Option<(i32, i32)>, a_reduire: Option<usize>, suivi: bool,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Cible { Feu(usize), Onglet(usize), FermerOnglet(usize), Plus, Retour, Suite, Parent, Chemin, Cote(usize), Colonne(Tri), Rang(usize), Vide }
+enum Cible { Feu(usize), Onglet(usize), FermerOnglet(usize), Plus, Retour, Suite, Parent, Chemin, Filtre, Vue(bool), Restaurer, Vider, Cote(usize), Colonne(Tri), Rang(usize), Vide }
 
 fn onglet(chemin: PathBuf) -> Onglet {
     Onglet { chemin, avant: vec![], apres: vec![], fiches: vec![], vues: vec![], choisies: HashSet::new(), curseur: 0, ancre: 0, haut: 0, filtre: String::new(), erreur: String::new(), charge: true, viser: None }
@@ -78,19 +86,23 @@ fn lecteurs() -> Vec<Fiche> {
             let lent = GetDriveTypeW(ptr(&c)) == 4;
             if !lent { let _ = GetVolumeInformationW(ptr(&c), Some(&mut n), None, None, None, None); }
             let e = etroit(&n);
-            Fiche { nom: if e.is_empty() { r.clone() } else { format!("{e} ({})", &r[..2]) }, chemin: r.into(), dossier: true, taille: 0, date: 0, cache: false }
+            Fiche { nom: if e.is_empty() { r.clone() } else { format!("{e} ({})", &r[..2]) }, chemin: r.into(), dossier: true, taille: 0, date: 0, cache: false, origine: String::new() }
         }).collect()
     }
 }
 pub fn lire_dossier(p: &Path) -> Result<Vec<Fiche>, String> {
     use std::os::windows::fs::MetadataExt;
     if p.as_os_str().is_empty() { return Ok(lecteurs()); }
+    if p == Path::new(CORBEILLE) {
+        return coque::lire_corbeille().map_err(|e| format!("Corbeille illisible : {}", e.message()))
+            .map(|v| v.into_iter().map(|j| Fiche { dossier: j.chemin.is_dir(), nom: j.nom, chemin: j.chemin, taille: j.taille, date: j.date, cache: false, origine: j.origine }).collect());
+    }
     let l = std::fs::read_dir(p).map_err(|e| match e.kind() { std::io::ErrorKind::PermissionDenied => "Accès refusé à ce dossier.".to_string(), std::io::ErrorKind::NotFound => "Ce dossier n’existe pas ou plus.".into(), _ => format!("Lecture impossible : {e}") })?;
     Ok(l.flatten().filter_map(|e| {
         // Sous Windows, ces informations viennent avec la liste : aucun acces disque de plus.
         let m = e.metadata().ok()?;
         let a = m.file_attributes();
-        Some(Fiche { nom: e.file_name().to_string_lossy().into_owned(), chemin: e.path(), dossier: a & 0x10 != 0, taille: m.file_size(), date: m.last_write_time(), cache: a & 6 != 0 })
+        Some(Fiche { nom: e.file_name().to_string_lossy().into_owned(), chemin: e.path(), dossier: a & 0x10 != 0, taille: m.file_size(), date: m.last_write_time(), cache: a & 6 != 0, origine: String::new() })
     }).collect())
 }
 /// Cree « Nouveau dossier », « Nouveau dossier (2) »…
@@ -159,11 +171,12 @@ impl Fenetre {
         let (j, p, hw) = (self.jeton, self.o().chemin.clone(), h.0 as isize);
         self.veille.store(j, Ordering::Relaxed);
         self.o().charge = true;
-        let t = if p.as_os_str().is_empty() { "Ce PC".into() } else { p.file_name().map_or(p.display().to_string(), |n| n.to_string_lossy().into_owned()) };
+        let t = titre(&p);
         unsafe { let t = large(t); let _ = SetWindowTextW(h, ptr(&t)); }
         // Dans un fil a part : un disque reseau endormi ne fige pas la fenetre.
         let q = p.clone();
         std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let l = Box::into_raw(Box::new(Lecture { jeton: j, fiches: lire_dossier(&q) }));
             if PostMessageW(HWND(hw as *mut _), LU, WPARAM(0), LPARAM(l as isize)).is_err() { drop(Box::from_raw(l)); }
         });
@@ -178,13 +191,15 @@ impl Fenetre {
         if !o.chemin.as_os_str().is_empty() { trier(&mut o.fiches, tri); }
         let p = o.chemin.clone();
         self.filtrer();
-        let v = self.visibles(h);
         let o = self.o();
         let existe: HashSet<&PathBuf> = o.fiches.iter().map(|f| &f.chemin).collect();
         o.choisies.retain(|c| existe.contains(c));
         if let Some(c) = o.viser.take() {
-            if let Some(n) = o.vues.iter().position(|i| o.fiches[*i].chemin == c) { o.curseur = n; o.ancre = n; o.choisies = HashSet::from([c]); o.haut = o.haut.max((n + 1).saturating_sub(v)); }
+            if let Some(n) = o.vues.iter().position(|i| o.fiches[*i].chemin == c) { o.curseur = n; o.ancre = n; o.choisies = HashSet::from([c]); }
+            self.suivre(h);
         }
+        // La corbeille n'est pas un vrai dossier : on surveille celui ou Windows range ce qu'elle contient.
+        let p = if p == Path::new(CORBEILLE) { self.o().fiches.first().and_then(|f| f.chemin.parent()).map(Path::to_path_buf).unwrap_or_default() } else { p };
         if !p.as_os_str().is_empty() { let j = l.jeton; coque::surveiller(p, h, CHANGE, j, move || veille.load(Ordering::Relaxed) == j); }
         redessiner(h);
     }
@@ -194,7 +209,7 @@ impl Fenetre {
         let q = simplifier(&o.filtre);
         o.vues = o.fiches.iter().enumerate().filter(|(_, f)| (caches || !f.cache) && (q.is_empty() || simplifier(&f.nom).contains(&q))).map(|(i, _)| i).collect();
         o.curseur = o.curseur.min(o.vues.len().saturating_sub(1));
-        o.haut = o.haut.min(o.vues.len().saturating_sub(1));
+        if o.haut >= o.vues.len() { o.haut = 0; }
     }
     fn aller(&mut self, h: HWND, p: PathBuf) {
         let o = self.o();
@@ -230,14 +245,44 @@ impl Fenetre {
         self.charger(h);
     }
     fn selection(&mut self) -> Vec<PathBuf> { let o = self.o(); o.vues.iter().map(|i| &o.fiches[*i].chemin).filter(|c| o.choisies.contains(*c)).cloned().collect() }
+    fn corbeille(&mut self) -> bool { self.o().chemin == Path::new(CORBEILLE) }
+    /// Restaure ou detruit, sans figer la fenetre.
+    fn vers_corbeille(&mut self, h: HWND, restaurer: bool) {
+        let v = self.selection();
+        if v.is_empty() { return; }
+        if !restaurer && message(h, &format!("Supprimer définitivement {} élément{} ? C’est irréversible.", v.len(), if v.len() > 1 { "s" } else { "" }), MB_YESNO | MB_ICONWARNING) != IDYES { return; }
+        if !restaurer { return coque::executer_a_cote(Operation::Oublier(v), h, CHANGE); }
+        coque::executer_a_cote(Operation::Restaurer(v), h, CHANGE);
+    }
     fn lancer(&mut self, h: HWND) {
+        if self.corbeille() {
+            let v = self.selection();
+            if !v.is_empty() && message(h, "Un élément de la corbeille doit être restauré avant d’être ouvert. Le restaurer ?", MB_YESNO | MB_ICONQUESTION) == IDYES { self.vers_corbeille(h, true); }
+            return;
+        }
         let o = self.o();
         let l: Vec<(PathBuf, bool)> = o.vues.iter().map(|i| &o.fiches[*i]).filter(|f| o.choisies.contains(&f.chemin)).map(|f| (f.chemin.clone(), f.dossier)).collect();
         if let [(p, true)] = &l[..] { return self.aller(h, p.clone()); }
         if l.len() > 15 && message(h, &format!("Ouvrir {} éléments d’un coup ?", l.len()), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
         for (p, d) in l { if d { ouvrir_dossier(p.as_os_str()); } else if !ouvrir(&p, "") { unsafe { let c = large(&p); let i = OPENASINFO { pcszFile: ptr(&c), pcszClass: windows::core::PCWSTR::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC }; let _ = SHOpenWithDialog(h, &i); } } }
     }
-    fn visibles(&self, h: HWND) -> usize { let mut r = RECT::default(); unsafe { let _ = GetClientRect(h, &mut r); } ((r.bottom - ech(h, ENTETE + PIED)) / ech(h, RANG)).max(1) as usize }
+    /// Hauteur au-dessus de la liste : outils, onglets s'il y en a plusieurs, titres des colonnes.
+    fn entete(&self) -> i32 { OUTILS + if self.onglets.len() > 1 { 36 } else { 0 } + if self.vue_icones { 6 } else { 28 } }
+    fn cadre_liste(&self, h: HWND) -> RECT { let mut r = RECT::default(); unsafe { let _ = GetClientRect(h, &mut r); } RECT { left: ech(h, COTE), top: ech(h, self.entete()), right: r.right, bottom: (r.bottom - ech(h, PIED)).max(ech(h, self.entete()) + 1) } }
+    fn cols(&self, h: HWND) -> usize { if !self.vue_icones { return 1; } let r = self.cadre_liste(h); ((r.right - r.left - ech(h, 20)) / ech(h, CASE.0)).max(1) as usize }
+    fn visibles(&self, h: HWND) -> usize { let r = self.cadre_liste(h); ((r.bottom - r.top) / ech(h, if self.vue_icones { CASE.1 } else { RANG })).max(1) as usize * self.cols(h) }
+    /// Le cadre d'un element, `n` etant sa place dans la liste affichee.
+    fn case(&self, h: HWND, n: usize) -> RECT {
+        let (r, c, k) = (self.cadre_liste(h), self.cols(h), n.saturating_sub(self.onglets[self.actif].haut));
+        if !self.vue_icones { return cadre(r.left + ech(h, 8), r.top + k as i32 * ech(h, RANG), r.right - r.left - ech(h, 20), ech(h, RANG)); }
+        let l = (r.right - r.left - ech(h, 20)) / c as i32;
+        cadre(r.left + ech(h, 8) + (k % c) as i32 * l, r.top + (k / c) as i32 * ech(h, CASE.1), l, ech(h, CASE.1))
+    }
+    fn defiler(&mut self, h: HWND, d: isize) {
+        let (c, v) = (self.cols(h), self.visibles(h));
+        let o = self.o();
+        o.haut = defiler(o.haut, o.vues.len(), c, v, d);
+    }
     fn choisir(&mut self, n: usize, maj: bool, ctrl: bool) {
         let o = self.o();
         if o.vues.is_empty() { return; }
@@ -252,114 +297,193 @@ impl Fenetre {
         else { o.choisies = HashSet::from([c(n)]); o.ancre = n; }
         o.curseur = n;
     }
-    fn suivre(&mut self, h: HWND) { let v = self.visibles(h); let o = self.o(); if o.curseur < o.haut { o.haut = o.curseur; } if o.curseur >= o.haut + v { o.haut = o.curseur + 1 - v; } }
-    fn icone(&mut self, f: &Fiche) -> isize {
+    fn suivre(&mut self, h: HWND) {
+        let (c, v) = (self.cols(h), self.visibles(h));
+        let o = self.o();
+        if o.curseur < o.haut { o.haut = o.curseur / c * c; }
+        if o.curseur >= o.haut + v { o.haut = (o.curseur / c * c + c).saturating_sub(v); }
+    }
+    /// Prepare l'image d'un element. Les grandes se lisent a cote ; la petite sert en attendant.
+    fn preparer(&mut self, f: &Fiche, t: i32) -> (String, String) {
         let x = f.chemin.extension().unwrap_or_default().to_string_lossy().to_lowercase();
         let propre = ["exe", "lnk", "ico", "url"].contains(&x.as_str()) || f.chemin.parent().is_none();
         // Les programmes ont chacun leur icone ; le reste se partage par extension.
         let k = if propre { f.chemin.to_string_lossy().into_owned() } else if f.dossier { "/".into() } else { format!(".{x}") };
-        if self.icones.len() > 3000 { for (_, i) in self.icones.drain() { unsafe { let _ = DestroyIcon(HICON(i as *mut _)); } } }
-        *self.icones.entry(k).or_insert_with(|| if propre { coque::icone(&f.chemin, f.dossier, false, false) } else { coque::icone(Path::new(&format!("x.{x}")), f.dossier, false, true) })
+        if self.icones.len() > 1000 { self.icones.clear(); }
+        self.icones.entry(k.clone()).or_insert_with(|| {
+            let i = if propre { coque::icone(&f.chemin, f.dossier, true, false) } else { coque::icone(Path::new(&format!("x.{x}")), f.dossier, true, true) };
+            let r = Image::depuis_icone(i, 32);
+            unsafe { let _ = DestroyIcon(HICON(i as *mut _)); }
+            r
+        });
+        if !self.vue_icones { return (k, String::new()); }
+        let apercu = ["jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "tif", "tiff", "mp4", "mkv", "mov", "avi", "webm", "pdf"].contains(&x.as_str());
+        let g = if apercu || propre || f.dossier { format!("{}|{}", f.chemin.display(), f.date) } else { k.clone() };
+        if !self.grandes.contains_key(&g) {
+            if self.grandes.len() > 600 { self.grandes.clear(); }
+            self.grandes.insert(g.clone(), None);
+            let _ = self.demandes.send(Demande { cle: g.clone(), chemin: f.chemin.clone(), taille: t, icone: !apercu });
+        }
+        (k, g)
     }
     fn zones(&self, h: HWND, l: i32, ht: i32) -> Vec<(RECT, Cible)> {
         let e = |v| ech(h, v);
-        let mut z = vec![];
-        for i in 0..3 { z.push((cadre(e(11 + i as i32 * 20), e(9), e(20), e(20)), Cible::Feu(i))); }
-        let lo = ((l - e(FEUX + 90)) / self.onglets.len() as i32).min(e(200));
-        for i in 0..self.onglets.len() {
-            let x = e(FEUX) + i as i32 * lo;
-            z.push((cadre(x + lo - e(26), e(8), e(20), e(20)), Cible::FermerOnglet(i)));
-            z.push((cadre(x, e(4), lo - e(4), e(30)), Cible::Onglet(i)));
-        }
-        z.push((cadre(e(FEUX) + self.onglets.len() as i32 * lo, e(4), e(30), e(30)), Cible::Plus));
-        for (i, c) in [Cible::Retour, Cible::Suite, Cible::Parent].into_iter().enumerate() { z.push((cadre(e(8 + i as i32 * 36), e(42), e(32), e(32)), c)); }
-        z.push((cadre(e(122), e(42), l - e(134), e(32)), Cible::Chemin));
-        for i in 0..self.cotes.len() { z.push((cadre(e(6), e(ENTETE - 30 + i as i32 * 30), e(COTE - 12), e(28)), Cible::Cote(i))); }
-        let [d, t] = colonnes(h, l);
-        z.push((cadre(e(COTE), e(82), d - e(COTE), e(28)), Cible::Colonne(Tri::Nom)));
-        z.push((cadre(d, e(82), t - d, e(28)), Cible::Colonne(Tri::Date)));
-        z.push((cadre(t, e(82), l - t, e(28)), Cible::Colonne(Tri::Taille)));
         let o = &self.onglets[self.actif];
-        for n in o.haut..o.vues.len().min(o.haut + self.visibles(h)) { z.push((cadre(e(COTE), e(ENTETE) + (n - o.haut) as i32 * e(RANG), l - e(COTE + 8), e(RANG)), Cible::Rang(n))); }
-        z.push((cadre(e(COTE), e(ENTETE), l - e(COTE), ht - e(ENTETE + PIED)), Cible::Vide));
+        let mut z = vec![];
+        for i in 0..3 { z.push((cadre(e(12 + i as i32 * 20), e(10), e(20), e(20)), Cible::Feu(i))); }
+        for (i, r) in self.places_cotes(h).into_iter().enumerate() { if r.bottom < ht { z.push((r, Cible::Cote(i))); } }
+        for (i, c) in [Cible::Retour, Cible::Suite, Cible::Parent].into_iter().enumerate() { z.push((cadre(e(COTE + 10 + i as i32 * 34), e(10), e(32), e(32)), c)); }
+        let mut x = l - e(12);
+        let mut droite = |z: &mut Vec<_>, v: i32, c| { x -= e(v); z.push((cadre(x, e(11), e(v), e(30)), c)); x -= e(if c == Cible::Vue(true) { 0 } else { 8 }); };
+        if o.chemin == Path::new(CORBEILLE) { droite(&mut z, 64, Cible::Vider); droite(&mut z, 88, Cible::Restaurer); } else { droite(&mut z, 150, Cible::Filtre); }
+        droite(&mut z, 34, Cible::Vue(true)); droite(&mut z, 34, Cible::Vue(false));
+        droite(&mut z, 32, Cible::Plus);
+        if self.onglets.len() > 1 {
+            let lo = (l - e(COTE + 16)) / self.onglets.len() as i32;
+            for i in 0..self.onglets.len() {
+                let x = e(COTE + 8) + i as i32 * lo;
+                z.push((cadre(x + e(4), e(OUTILS + 5), e(20), e(20)), Cible::FermerOnglet(i)));
+                z.push((cadre(x, e(OUTILS), lo - e(4), e(30)), Cible::Onglet(i)));
+            }
+        }
+        if !self.vue_icones {
+            let ([d, t], y) = (colonnes(h, l), e(self.entete() - 28));
+            z.push((cadre(e(COTE), y, d - e(COTE), e(28)), Cible::Colonne(Tri::Nom)));
+            z.push((cadre(d, y, t - d, e(28)), Cible::Colonne(Tri::Date)));
+            z.push((cadre(t, y, l - t, e(28)), Cible::Colonne(Tri::Taille)));
+        }
+        for n in o.haut..o.vues.len().min(o.haut + self.visibles(h)) { z.push((self.case(h, n), Cible::Rang(n))); }
+        z.push((self.cadre_liste(h), Cible::Vide));
+        z.push((cadre(e(COTE), ht - e(PIED), (l - e(COTE)) * 2 / 3, e(PIED)), Cible::Chemin));
         z
     }
-    fn dessiner(&mut self, h: HWND, t: &Toile) {
-        let e = |v| ech(h, v);
-        t.plein(cadre(0, 0, t.l, t.h), PANNEAU);
-        t.plein(cadre(0, 0, t.l, e(36)), FOND);
-        t.plein(cadre(0, e(80), e(COTE - 4), t.h), FOND);
-        let [d, tl] = colonnes(h, t.l);
-        for (r, c) in self.zones(h, t.l, t.h) {
-            let survol = self.survol == Some(c);
-            let fleche = |s: &str, ok: bool| { if survol && ok { t.arrondi(r, SURVOL, e(8)); } t.texte(s, r, if ok { TEXTE } else { SURVOL }, e(18), false, CENTRE); };
-            match c {
-                Cible::Onglet(i) => {
-                    t.arrondi(r, if i == self.actif { PANNEAU } else if survol { SURVOL } else { FOND }, e(8));
-                    let p = &self.onglets[i].chemin;
-                    let n = if p.as_os_str().is_empty() { "Ce PC".into() } else { p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned() };
-                    t.texte(&n, RECT { left: r.left + e(12), right: r.right - e(26), ..r }, if i == self.actif { TEXTE } else { DISCRET }, e(13), false, GAUCHE);
-                    t.texte("×", cadre(r.right - e(24), r.top, e(20), r.bottom - r.top), DISCRET, e(15), false, CENTRE);
-                }
+    fn places_cotes(&self, h: HWND) -> Vec<RECT> {
+        let mut y = 42;
+        self.cotes.iter().map(|c| { if c.titre.is_some() { y += 30; } y += 30; cadre(ech(h, 8), ech(h, y - 30), ech(h, COTE - 16), ech(h, 29)) }).collect()
+    }
+    fn peindre(&mut self, h: HWND, l: i32, ht: i32) {
+        const FOND: u32 = 0xFF1E1E20; const COLONNE: u32 = 0xFF2A2A2E; const LEGER: u32 = 0xFF333338; const BLEU: u32 = 0xFF2F7DF6;
+        if self.calque.as_ref().map(|c| (c.l, c.h)) != Some((l, ht)) { self.calque = Calque::neuf(l, ht); }
+        let Some(c) = self.calque.take() else { return };
+        let k = ech(h, 100) as f32 / 100.0;
+        let e = |v: f32| v * k;
+        let f = |r: RECT| (r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
+        let bouts = |r: Rect, g: f32, d: f32| (r.0 + e(g), r.1, (r.2 - e(g + d)).max(1.0), r.3);
+        let uni = |r: Rect, a: f32, t: u32| c.carre(r, e(a), t, t);
+        let (lf, hf, cote) = (l as f32, ht as f32, ech(h, COTE) as f32);
+        uni((-20.0, -20.0, lf + 40.0, hf + 40.0), 1.0, FOND);
+        uni((-20.0, -20.0, cote + 20.0, hf + 40.0), 1.0, COLONNE);
+        uni((cote, 0.0, 1.0, hf), 0.1, 0xFF111113);
+        for (r, q) in self.places_cotes(h).into_iter().zip(&self.cotes) { if let Some(t) = q.titre { let r = f(r); c.ecrire(t, (r.0 + e(6.0), r.1 - e(24.0), r.2, e(22.0)), e(11.0), true, 0xFF85858F, Sens::Gauche); } }
+        let zones = self.zones(h, l, ht);
+        let titre_x = cote + e(122.0);
+        let titre_fin = zones.iter().find(|z| z.1 == Cible::Plus).map_or(lf, |z| z.0.left as f32);
+        c.ecrire(&titre(&self.onglets[self.actif].chemin), (titre_x, e(10.0), (titre_fin - titre_x - e(8.0)).max(1.0), e(32.0)), e(15.0), true, BLANC, Sens::Gauche);
+        let [d, tl] = colonnes(h, l).map(|x| x as f32);
+        for (z, q) in zones {
+            let (r, survol) = (f(z), self.survol == Some(q));
+            let bouton = |s: &str, ok: bool| { if survol && ok { uni(r, 8.0, LEGER); } c.ecrire(s, (r.0, r.1 - e(1.0), r.2, r.3), e(20.0), false, if ok { 0xFFD8D8DE } else { 0xFF55555B }, Sens::Centre); };
+            let pastille = |s: &str, ok: bool| { uni(r, 7.0, if survol && ok { 0xFF45454B } else { LEGER }); c.ecrire(s, r, e(12.5), false, if ok { BLANC } else { 0xFF77777F }, Sens::Centre); };
+            match q {
+                Cible::Vide => {}
                 Cible::Feu(i) => {
+                    let (x, y) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
+                    c.rond(x, y, e(12.5), [0xFFFF5E57, 0xFFFEBC2E, 0xFF28C840][i]);
                     // Le signe n'apparait qu'au survol, comme une invitation.
-                    let d = cadre(r.left + e(4), r.top + e(4), e(12), e(12));
-                    t.arrondi(d, COLORREF([0x575eff, 0x2ebcfe, 0x40c828][i]), e(12));
-                    if matches!(self.survol, Some(Cible::Feu(_))) { t.texte(["×", "–", "+"][i], d, COLORREF(0x202020), e(11), true, CENTRE); }
-                }
-                Cible::FermerOnglet(_) | Cible::Vide => {}
-                Cible::Plus => fleche("+", true),
-                Cible::Retour => fleche("‹", !self.onglets[self.actif].avant.is_empty()),
-                Cible::Suite => fleche("›", !self.onglets[self.actif].apres.is_empty()),
-                Cible::Parent => fleche("↑", !self.onglets[self.actif].chemin.as_os_str().is_empty()),
-                Cible::Chemin => {
-                    t.arrondi(r, FOND, e(8));
-                    let p = &self.onglets[self.actif].chemin;
-                    let s = if p.as_os_str().is_empty() { "Ce PC".into() } else { p.display().to_string() };
-                    t.texte(&s, RECT { left: r.left + e(12), right: r.right - e(8), ..r }, TEXTE, e(14), false, GAUCHE);
+                    if matches!(self.survol, Some(Cible::Feu(_))) { c.ecrire(["×", "–", "+"][i], (r.0, r.1 - e(0.5), r.2, r.3), e(11.0), true, 0xC0000000, Sens::Centre); }
                 }
                 Cible::Cote(i) => {
-                    let ici = self.cotes[i].1 == self.onglets[self.actif].chemin;
-                    if ici || survol { t.arrondi(r, if ici { CHOISI } else { SURVOL }, e(8)); }
-                    t.texte(&self.cotes[i].0, RECT { left: r.left + e(12), ..r }, if ici { TEXTE } else { DISCRET }, e(13), false, GAUCHE);
+                    let ici = self.cotes[i].chemin == self.onglets[self.actif].chemin;
+                    if ici || survol { uni(r, 7.0, if ici { 0xFF47474E } else { 0xFF36363B }); }
+                    c.symbole(self.cotes[i].symbole, (r.0 + e(4.0), r.1, e(26.0), r.3), e(14.5), 0xFF4C9BFF);
+                    c.ecrire(&self.cotes[i].nom, bouts(r, 34.0, 6.0), e(13.0), false, BLANC, Sens::Gauche);
                 }
-                Cible::Colonne(k) => {
-                    let n = match k { Tri::Nom => "Nom", Tri::Date => "Modifié", Tri::Taille => "Taille" };
-                    let s = if self.tri.0 == k { format!("{n} {}", if self.tri.1 { "↓" } else { "↑" }) } else { n.into() };
-                    t.texte(&s, RECT { left: r.left + e(12), right: r.right - e(20), ..r }, DISCRET, e(12), false, if k == Tri::Taille { DROITE } else { GAUCHE });
+                Cible::Retour => bouton("‹", !self.onglets[self.actif].avant.is_empty()),
+                Cible::Suite => bouton("›", !self.onglets[self.actif].apres.is_empty()),
+                Cible::Parent => bouton("↑", !self.onglets[self.actif].chemin.as_os_str().is_empty()),
+                Cible::Plus => bouton("+", true),
+                Cible::Vue(v) => { let ici = v == self.vue_icones; if ici || survol { uni(r, 7.0, if ici { 0xFF47474E } else { LEGER }); } c.symbole(if v { TUILES } else { LISTE }, r, e(14.0), if ici { BLANC } else { GRIS }); }
+                Cible::Restaurer => pastille("Restaurer", !self.onglets[self.actif].choisies.is_empty()),
+                Cible::Vider => pastille("Vider", !self.onglets[self.actif].fiches.is_empty()),
+                Cible::Filtre => {
+                    let t = &self.onglets[self.actif].filtre;
+                    uni(r, 8.0, LEGER);
+                    if !t.is_empty() { c.bord((r.0 + 0.5, r.1 + 0.5, r.2 - 1.0, r.3 - 1.0), e(8.0), BLEU, 1.5); }
+                    c.symbole(LOUPE, (r.0 + e(4.0), r.1, e(24.0), r.3), e(12.0), GRIS);
+                    c.ecrire(if t.is_empty() { "Tapez pour filtrer" } else { t }, bouts(r, 28.0, 4.0), e(12.5), false, if t.is_empty() { 0xFF85858F } else { BLANC }, Sens::Gauche);
+                }
+                Cible::Onglet(i) => {
+                    let ici = i == self.actif;
+                    uni(r, 8.0, if ici { 0xFF3C3C42 } else if survol { LEGER } else { 0xFF27272A });
+                    c.ecrire(&titre(&self.onglets[i].chemin), bouts(r, 26.0, 26.0), e(12.5), false, if ici { BLANC } else { GRIS }, Sens::Centre);
+                    if survol || self.survol == Some(Cible::FermerOnglet(i)) { c.ecrire("×", (r.0 + e(4.0), r.1, e(20.0), r.3), e(14.0), false, GRIS, Sens::Centre); }
+                }
+                Cible::FermerOnglet(_) => {}
+                Cible::Colonne(t) => {
+                    let n = match t { Tri::Nom => "Nom", Tri::Date if self.onglets[self.actif].chemin == Path::new(CORBEILLE) => "Supprimé le", Tri::Date => "Modifié le", Tri::Taille => "Taille" };
+                    let ici = self.tri.0 == t;
+                    let s = if ici { format!("{n}  {}", if self.tri.1 { "↓" } else { "↑" }) } else { n.into() };
+                    c.ecrire(&s, if t == Tri::Taille { bouts(r, 0.0, 24.0) } else { bouts(r, 14.0, 4.0) }, e(11.5), ici, if ici || survol { BLANC } else { GRIS }, if t == Tri::Taille { Sens::Droite } else { Sens::Gauche });
+                    uni((r.0, r.1 + r.3 - 1.0, r.2, 1.0), 0.1, 0xFF35353A);
                 }
                 Cible::Rang(n) => {
                     let o = &self.onglets[self.actif];
-                    let f = o.fiches[o.vues[n]].clone();
-                    let (choisie, curseur) = (o.choisies.contains(&f.chemin), o.curseur == n);
-                    if choisie { t.arrondi(r, CHOISI, e(6)); } else if survol { t.arrondi(r, SURVOL, e(6)); }
-                    if curseur { t.plein(cadre(r.left, r.top + e(6), e(3), e(RANG - 12)), ACCENT); }
-                    let i = self.icone(&f);
-                    t.icone(i, r.left + e(12), r.top + e(6), e(16));
-                    t.texte(&f.nom, RECT { left: r.left + e(38), right: d, ..r }, if f.cache { DISCRET } else { TEXTE }, e(13), false, GAUCHE);
-                    t.texte(&date_lisible(f.date), RECT { left: d + e(12), right: tl, ..r }, DISCRET, e(12), false, GAUCHE);
-                    if !f.dossier { t.texte(&taille_lisible(f.taille), RECT { left: tl, right: r.right - e(12), ..r }, DISCRET, e(12), false, DROITE); }
+                    let g = o.fiches[o.vues[n]].clone();
+                    let (choisie, curseur, vise) = (o.choisies.contains(&g.chemin), o.curseur == n, !o.choisies.is_empty());
+                    let (petite, grande) = self.preparer(&g, ech(h, ICONE));
+                    let petite = self.icones.get(&petite).and_then(Option::as_ref);
+                    let encre = if g.cache { GRIS } else { BLANC };
+                    if self.vue_icones {
+                        let b = (r.0 + (r.2 - e(ICONE as f32)) / 2.0, r.1 + e(10.0), e(ICONE as f32), e(ICONE as f32));
+                        if choisie || survol { uni((b.0 - e(8.0), b.1 - e(6.0), b.2 + e(16.0), b.3 + e(12.0)), 10.0, if choisie { 0xFF3F3F46 } else { 0xFF2B2B2F }); }
+                        if let Some(i) = self.grandes.get(&grande).and_then(Option::as_ref).or(petite) { c.image_dans(i, b); }
+                        let t = (r.0 + e(4.0), b.1 + b.3 + e(9.0), r.2 - e(8.0), e(36.0));
+                        // Sur le nom d'un element choisi, une pastille de la largeur du texte.
+                        if choisie { let (lt, hb) = c.mesurer(&g.nom, t.2, e(12.5)); uni((t.0 + (t.2 - lt) / 2.0 - e(3.0), t.1 - e(1.0), lt + e(6.0), hb.min(t.3) + e(2.0)), 5.0, BLEU); }
+                        c.paragraphe(&g.nom, t, e(12.5), encre);
+                    } else {
+                        if choisie { uni(r, 6.0, 0xFF2A66CC); } else if survol { uni(r, 6.0, LEGER); } else if n % 2 == 1 { uni(r, 6.0, 0xFF242427); }
+                        if curseur && !choisie && vise { c.bord((r.0 + 0.5, r.1 + 0.5, r.2 - 1.0, r.3 - 1.0), e(6.0), BLEU, 1.0); }
+                        if let Some(i) = petite { c.image_dans(i, (r.0 + e(8.0), r.1 + e(5.0), e(20.0), e(20.0))); }
+                        let second = if choisie { 0xFFDCE6FA } else { GRIS };
+                        c.ecrire(&g.nom, (r.0 + e(36.0), r.1, (d - r.0 - e(40.0)).max(1.0), r.3), e(13.0), false, encre, Sens::Gauche);
+                        c.ecrire(&date_lisible(g.date), (d + e(14.0), r.1, tl - d - e(14.0), r.3), e(12.0), false, second, Sens::Gauche);
+                        if !g.dossier { c.ecrire(&taille_lisible(g.taille), (tl, r.1, (r.0 + r.2 - tl - e(12.0)).max(1.0), r.3), e(12.0), false, second, Sens::Droite); }
+                    }
+                }
+                Cible::Chemin => {
+                    uni((cote + 1.0, r.1, lf, 1.0), 0.1, 0xFF35353A);
+                    let o = &self.onglets[self.actif];
+                    // Dans la corbeille, on veut savoir d'ou vient ce qu'on a choisi.
+                    let s = match o.fiches.iter().find(|f| o.choisies.contains(&f.chemin)) { Some(f) if !f.origine.is_empty() => format!("Vient de {}", f.origine), _ => chemin_lisible(&o.chemin) };
+                    c.ecrire(&s, bouts(r, 14.0, 4.0), e(11.5), false, if survol { BLANC } else { GRIS }, Sens::Gauche);
                 }
             }
         }
-        let o = &self.onglets[self.actif];
-        let vide = if o.charge { "Lecture…" } else if !o.erreur.is_empty() { &o.erreur } else if !o.filtre.is_empty() { "Aucun nom ne correspond" } else { "Dossier vide" };
-        if o.vues.is_empty() { t.texte(vide, cadre(e(COTE), e(ENTETE + 30), t.l - e(COTE), e(30)), DISCRET, e(14), false, CENTRE); }
+        let zone = f(self.cadre_liste(h));
         let v = self.visibles(h);
+        let o = &self.onglets[self.actif];
+        let vide = if o.charge { "Lecture…" } else if !o.erreur.is_empty() { &o.erreur } else if !o.filtre.is_empty() { "Aucun nom ne correspond" } else if o.chemin == Path::new(CORBEILLE) { "La corbeille est vide" } else { "Dossier vide" };
+        if o.vues.is_empty() { c.ecrire(vide, zone, e(14.0), false, GRIS, Sens::Centre); }
         if o.vues.len() > v {
-            let hz = t.h - e(ENTETE + PIED);
-            let hp = (hz as i64 * v as i64 / o.vues.len() as i64).max(e(20) as i64) as i32;
-            let y = ((hz - hp) as i64 * o.haut as i64 / (o.vues.len() - v) as i64) as i32;
-            t.arrondi(cadre(t.l - e(7), e(ENTETE) + y, e(4), hp), DISCRET, e(4));
+            let hp = (zone.3 * v as f32 / o.vues.len() as f32).max(e(28.0));
+            let y = (zone.3 - hp) * (o.haut as f32 / (o.vues.len() - v) as f32).min(1.0);
+            uni((lf - e(9.0), zone.1 + y, e(6.0), hp), 3.0, 0x70FFFFFF);
         }
-        let mut s = format!("{} élément{}", o.vues.len(), if o.vues.len() > 1 { "s" } else { "" });
+        let s = |n: usize| if n > 1 { "s" } else { "" };
+        let mut t = format!("{} élément{}", o.vues.len(), s(o.vues.len()));
         if !o.choisies.is_empty() {
             let total: u64 = o.fiches.iter().filter(|f| !f.dossier && o.choisies.contains(&f.chemin)).map(|f| f.taille).sum();
-            s += &format!("   ·   {} choisi{}", o.choisies.len(), if o.choisies.len() > 1 { "s" } else { "" });
-            if total > 0 { s += &format!(", {}", taille_lisible(total)); }
+            t = format!("{} sur {} choisi{}", o.choisies.len(), o.vues.len(), s(o.choisies.len()));
+            if total > 0 { t += &format!(", {}", taille_lisible(total)); }
         }
-        if !o.filtre.is_empty() { s += &format!("   ·   Filtre : {}   (Échap pour l’enlever)", o.filtre); }
-        t.texte(&s, cadre(e(COTE + 12), t.h - e(PIED), t.l - e(COTE + 24), e(PIED)), DISCRET, e(12), false, GAUCHE);
+        c.ecrire(&t, (lf - e(260.0), hf - e(PIED as f32), e(246.0), e(PIED as f32)), e(11.5), false, GRIS, Sens::Droite);
+        self.calque = Some(c);
+    }
+    fn montrer_en(&mut self, h: HWND, icones: bool) {
+        self.vue_icones = icones;
+        reg_ecrire(CLE, "Vue", if icones { "icones" } else { "liste" });
+        self.o().haut = 0; self.suivre(h);
     }
     // ---- champ de saisie partage : chemin ou nouveau nom ----
     fn editer(&mut self, h: HWND, g: Champ) {
@@ -367,16 +491,18 @@ impl Fenetre {
         unsafe { let _ = GetClientRect(h, &mut r); }
         let e = |v| ech(h, v);
         let (z, s, fin) = match g {
-            Champ::Chemin => (cadre(e(130), e(48), r.right - e(150), e(22)), self.o().chemin.display().to_string(), usize::MAX),
+            Champ::Chemin => (cadre(e(COTE + 122), e(16), r.right - e(COTE + 122 + 290), e(20)), self.o().chemin.display().to_string(), usize::MAX),
             Champ::Nom => {
                 self.suivre(h);
-                let (n, haut) = (self.o().curseur, self.o().haut);
+                let n = self.o().curseur;
+                if self.corbeille() { return; }
                 let Some(f) = ({ let o = self.o(); o.vues.get(n).map(|i| o.fiches[*i].clone()) }) else { return };
                 if f.chemin.parent().is_none() { return; }
                 self.choisir(n, false, false);
                 // Comme partout : l'extension n'est pas selectionnee.
                 let fin = if f.dossier { usize::MAX } else { Path::new(&f.nom).file_stem().map_or(usize::MAX, |s| s.to_string_lossy().encode_utf16().count()) };
-                (cadre(e(COTE + 36), e(ENTETE) + (n - haut) as i32 * e(RANG) + e(3), colonnes(h, r.right)[0] - e(COTE + 40), e(22)), f.nom, fin)
+                let c = self.case(h, n);
+                (if self.vue_icones { cadre(c.left, c.top + e(ICONE + 18), c.right - c.left, e(20)) } else { cadre(c.left + e(38), c.top + e(6), colonnes(h, r.right)[0] - c.left - e(42), e(19)) }, f.nom, fin)
             }
         };
         unsafe {
@@ -399,8 +525,8 @@ impl Fenetre {
         match g {
             Champ::Chemin => {
                 let s = s.trim_matches('"');
-                let p = if s.eq_ignore_ascii_case("ce pc") { PathBuf::new() } else { PathBuf::from(developper(s)) };
-                if p.as_os_str().is_empty() || p.is_dir() { self.aller(h, p); } else if p.is_file() { ouvrir(&p, ""); } else { message(h, &format!("« {s} » est introuvable."), MB_ICONINFORMATION); }
+                let p = if s.eq_ignore_ascii_case("ce pc") { PathBuf::new() } else if s.eq_ignore_ascii_case("corbeille") || s == CORBEILLE { PathBuf::from(CORBEILLE) } else { PathBuf::from(developper(s)) };
+                if p.as_os_str().is_empty() || p == Path::new(CORBEILLE) || p.is_dir() { self.aller(h, p); } else if p.is_file() { ouvrir(&p, ""); } else { message(h, &format!("« {s} » est introuvable."), MB_ICONINFORMATION); }
             }
             Champ::Nom => {
                 let Some(p) = self.selection().first().cloned() else { return };
@@ -413,7 +539,7 @@ impl Fenetre {
     }
     fn coller(&mut self, h: HWND) {
         let d = self.o().chemin.clone();
-        if d.as_os_str().is_empty() { return; }
+        if d.as_os_str().is_empty() || self.corbeille() { return; }
         if let Some((v, couper)) = prendre(h) {
             if couper { unsafe { if OpenClipboard(h).is_ok() { let _ = EmptyClipboard(); let _ = CloseClipboard(); } } }
             coque::executer_a_cote(if couper { Operation::Deplacer(v, d) } else { Operation::Copier(v, d) }, h, CHANGE);
@@ -421,10 +547,16 @@ impl Fenetre {
     }
     fn creer_dossier(&mut self, h: HWND) {
         let d = self.o().chemin.clone();
-        if d.as_os_str().is_empty() { return; }
+        if d.as_os_str().is_empty() || self.corbeille() { return; }
         match nouveau_dossier(&d) { Some(p) => { self.o().filtre.clear(); self.o().viser = Some(p); self.charger(h); } None => { message(h, "Impossible de créer un dossier ici.", MB_ICONWARNING); } }
     }
+    fn vider(&mut self, h: HWND) { unsafe { let _ = SHEmptyRecycleBinW(h, None, 0); } self.charger(h); }
     fn clic_droit(&mut self, h: HWND, sur: bool) {
+        if self.corbeille() {
+            if sur { match menu(h, &["Restaurer", "", "Supprimer définitivement"]) { Some(0) => self.vers_corbeille(h, true), Some(2) => self.vers_corbeille(h, false), _ => {} } }
+            else if menu(h, &["Vider la corbeille"]).is_some() { self.vider(h); }
+            return;
+        }
         if sur {
             let v = self.selection();
             if coque::menu_fichiers(&v).as_deref() == Some("rename") { self.editer(h, Champ::Nom); }
@@ -454,8 +586,10 @@ impl Fenetre {
             VK_RIGHT if alt => self.historique(h, false),
             VK_UP if alt => self.parent(h),
             VK_RETURN if alt => for p in self.selection().iter().take(5) { coque::proprietes(p) },
-            VK_DOWN => { let i = if self.o().choisies.is_empty() && c == 0 { 0 } else { c + 1 }; va(self, i) }
-            VK_UP => va(self, c.saturating_sub(1)),
+            VK_LEFT if self.vue_icones => va(self, c.saturating_sub(1)),
+            VK_RIGHT if self.vue_icones => va(self, c + 1),
+            VK_DOWN => { let i = if self.o().choisies.is_empty() && c == 0 { 0 } else { c + self.cols(h) }; va(self, i) }
+            VK_UP => { let i = c.saturating_sub(self.cols(h)); va(self, i) }
             VK_NEXT => va(self, c + v),
             VK_PRIOR => va(self, c.saturating_sub(v)),
             VK_HOME => va(self, 0),
@@ -463,12 +597,16 @@ impl Fenetre {
             VK_RETURN => self.lancer(h),
             VK_F2 => self.editer(h, Champ::Nom),
             VK_F5 => self.charger(h),
+            VK_DELETE if self.corbeille() => self.vers_corbeille(h, false),
             VK_DELETE => { let s = self.selection(); if !s.is_empty() && s.iter().all(|p| p.parent().is_some()) { coque::executer_a_cote(if maj { Operation::Detruire(s) } else { Operation::Corbeille(s) }, h, CHANGE); } }
             VK_ESCAPE => { if self.o().filtre.is_empty() { self.o().choisies.clear(); } self.o().filtre.clear(); self.filtrer(); }
             VK_BACK => { if self.o().filtre.pop().is_none() { self.parent(h); } else { self.filtrer(); } }
             VK_TAB if ctrl => { let n = self.onglets.len(); self.actif = (self.actif + if maj { n - 1 } else { 1 }) % n; self.charger(h); }
             _ if ctrl => match k.0 as u8 {
                 b'A' => { let o = self.o(); o.choisies = o.vues.iter().map(|i| o.fiches[*i].chemin.clone()).collect(); }
+                b'1' => self.montrer_en(h, true),
+                b'2' => self.montrer_en(h, false),
+                b'C' | b'X' if self.corbeille() => {}
                 b'C' => poser(h, &self.selection(), false),
                 b'X' => poser(h, &self.selection(), true),
                 b'V' => self.coller(h),
@@ -486,6 +624,7 @@ impl Fenetre {
         true
     }
     fn glisser(&mut self, h: HWND) {
+        if self.corbeille() { return; }
         let v = self.selection();
         unsafe {
             let mut pidls = vec![];
@@ -496,7 +635,28 @@ impl Fenetre {
         self.charger(h);
     }
 }
-fn colonnes(h: HWND, l: i32) -> [i32; 2] { let t = l - ech(h, 100); [(t - ech(h, 150)).max(ech(h, COTE + 100)), t.max(ech(h, COTE + 200))] }
+fn colonnes(h: HWND, l: i32) -> [i32; 2] { let t = l - ech(h, 110); [(t - ech(h, 150)).max(ech(h, COTE + 100)), t.max(ech(h, COTE + 200))] }
+/// Avance de `d` lignes sans jamais depasser la derniere page. `c` : elements par ligne, `v` : elements visibles.
+fn defiler(haut: usize, n: usize, c: usize, v: usize, d: isize) -> usize {
+    let fin = n.div_ceil(c).saturating_sub(v / c);
+    (haut / c).saturating_add_signed(d).min(fin) * c
+}
+fn titre(p: &Path) -> String {
+    if p.as_os_str().is_empty() { "Ce PC".into() } else if p == Path::new(CORBEILLE) { "Corbeille".into() } else { p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned() }
+}
+fn chemin_lisible(p: &Path) -> String { if p.as_os_str().is_empty() || p == Path::new(CORBEILLE) { titre(p) } else { p.display().to_string() } }
+/// Le fil qui lit les grandes icones et les apercus, un par un.
+fn atelier(h: HWND, r: std::sync::mpsc::Receiver<Demande>) {
+    let h = h.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        for d in r {
+            let Some(p) = coque::vignette(d.chemin.as_os_str(), d.taille, d.icone) else { continue };
+            let b = Box::into_raw(Box::new((d.cle, p)));
+            if PostMessageW(HWND(h as *mut _), IMAGE, WPARAM(0), LPARAM(b as isize)).is_err() { drop(Box::from_raw(b)); }
+        }
+    });
+}
 /// Remplace %USERPROFILE% et les autres variables.
 fn developper(s: &str) -> String {
     let c = large(s);
@@ -521,42 +681,31 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     let _ = GetClientRect(h, &mut r);
     let cible = |f: &Fenetre, x, y| f.zones(h, r.right, r.bottom).into_iter().find(|(z, _)| dans(z, x, y)).map(|z| z.1);
     let (x, y) = point(l);
+    if let Some(r) = sans_titre(h, m, w, l, |x, y| y < ech(h, OUTILS) && cible(f, x, y).is_none()) { return r; }
     match m {
-        WM_PAINT => { peindre(h, |t| f.dessiner(h, t)); return LRESULT(0); }
+        WM_PAINT => {
+            let mut p = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut p);
+            f.peindre(h, r.right.max(1), r.bottom.max(1));
+            if let Some(c) = &f.calque { c.copier(dc); }
+            let _ = EndPaint(h, &p);
+        }
+        IMAGE => { let (k, (p, l, ht)) = *Box::from_raw(l.0 as *mut (String, coque::Pixels)); f.grandes.insert(k, Image::depuis_pixels(p, l, ht)); redessiner(h); }
+        // Le champ de saisie, aux couleurs de la fenetre.
+        WM_CTLCOLOREDIT => { let dc = HDC(w.0 as *mut _); SetTextColor(dc, COLORREF(0xF7F2F2)); SetBkColor(dc, COLORREF(0x423C3C)); SetDCBrushColor(dc, COLORREF(0x423C3C)); return LRESULT(GetStockObject(DC_BRUSH).0 as isize); }
         WM_ERASEBKGND => return LRESULT(1),
-        // Pas de barre de titre Windows : tout le cadre est a nous.
-        WM_NCCALCSIZE if w.0 != 0 => {
-            if IsZoomed(h).as_bool() {
-                // Agrandie, une fenetre deborde de la taille de son ancienne bordure.
-                let b = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
-                let r = &mut (*(l.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0];
-                r.left += b; r.top += b; r.right -= b; r.bottom -= b;
-            }
-            return LRESULT(0);
-        }
-        WM_NCHITTEST => {
-            let mut p = POINT { x, y };
-            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(h, &mut p);
-            let b = ech(h, 5);
-            if !IsZoomed(h).as_bool() {
-                let (g, d, ht, bs) = (p.x < b, p.x >= r.right - b, p.y < b, p.y >= r.bottom - b);
-                let c = match (ht, bs, g, d) { (true, _, true, _) => HTTOPLEFT, (true, _, _, true) => HTTOPRIGHT, (_, true, true, _) => HTBOTTOMLEFT, (_, true, _, true) => HTBOTTOMRIGHT, (true, ..) => HTTOP, (_, true, ..) => HTBOTTOM, (_, _, true, _) => HTLEFT, (_, _, _, true) => HTRIGHT, _ => 0 };
-                if c != 0 { return LRESULT(c as isize); }
-            }
-            return LRESULT(if p.y < ech(h, 40) && cible(f, p.x, p.y).is_none() { HTCAPTION } else { HTCLIENT } as isize);
-        }
         LU => f.arriver(h, *Box::from_raw(l.0 as *mut Lecture)),
         CHANGE => if (w.0 == 0 || w.0 == f.jeton) && f.genre.is_none() { f.charger(h); },
         VALIDER => f.valider(h, true),
         ANNULER => f.valider(h, false),
-        WM_GETMINMAXINFO => { let i = &mut *(l.0 as *mut MINMAXINFO); i.ptMinTrackSize = POINT { x: ech(h, 560), y: ech(h, 320) }; }
+        WM_GETMINMAXINFO => { let i = &mut *(l.0 as *mut MINMAXINFO); i.ptMinTrackSize = POINT { x: ech(h, 720), y: ech(h, 360) }; }
         WM_KEYDOWN | WM_SYSKEYDOWN => if !f.touche(h, VIRTUAL_KEY(w.0 as u16)) { return DefWindowProcW(h, m, w, l); },
         WM_SYSCHAR => {}
         WM_CHAR => if let Some(c) = char::from_u32(w.0 as u32).filter(|c| !c.is_control()) {
             // Taper filtre la liste ; une espace en tete serait invisible.
             if GetKeyState(VK_CONTROL.0 as i32) >= 0 || GetKeyState(VK_MENU.0 as i32) < 0 { if c != ' ' || !f.o().filtre.is_empty() { f.o().filtre.push(c); f.o().curseur = 0; f.filtrer(); f.choisir(0, false, false); redessiner(h); } }
         },
-        WM_MOUSEWHEEL => { let v = f.visibles(h); let o = f.o(); o.haut = if (w.0 >> 16) as i16 > 0 { o.haut.saturating_sub(3) } else { (o.haut + 3).min(o.vues.len().saturating_sub(v)) }; redessiner(h); }
+        WM_MOUSEWHEEL => { let n = if f.vue_icones { 1 } else { 3 }; f.defiler(h, if (w.0 >> 16) as i16 > 0 { -n } else { n }); redessiner(h); }
         WM_MOUSEMOVE => {
             if let Some((gx, gy)) = f.glisse { if w.0 & 1 != 0 && (x - gx).abs() + (y - gy).abs() > ech(h, 8) { f.glisse = None; f.a_reduire = None; let _ = ReleaseCapture(); f.glisser(h); return LRESULT(0); } }
             if !f.suivi { let mut s = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 }; f.suivi = TrackMouseEvent(&mut s).is_ok(); }
@@ -582,8 +731,12 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 Some(Cible::Retour) => f.historique(h, true),
                 Some(Cible::Suite) => f.historique(h, false),
                 Some(Cible::Parent) => f.parent(h),
+                Some(Cible::Filtre) => { f.o().filtre.clear(); f.filtrer(); }
+                Some(Cible::Vue(v)) => f.montrer_en(h, v),
+                Some(Cible::Restaurer) => f.vers_corbeille(h, true),
+                Some(Cible::Vider) => if !f.o().fiches.is_empty() { f.vider(h); },
                 Some(Cible::Chemin) => f.editer(h, Champ::Chemin),
-                Some(Cible::Cote(i)) => { let p = f.cotes[i].1.clone(); f.aller(h, p); }
+                Some(Cible::Cote(i)) => { let p = f.cotes[i].chemin.clone(); f.aller(h, p); }
                 Some(Cible::Colonne(t)) => { f.tri = (t, if f.tri.0 == t { !f.tri.1 } else { t != Tri::Nom }); let k = f.tri; let o = f.o(); if !o.chemin.as_os_str().is_empty() { trier(&mut o.fiches, k); } f.filtrer(); }
                 None => {}
             }
@@ -599,7 +752,7 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         WM_LBUTTONDBLCLK => { f.glisse = None; f.a_reduire = None; match cible(f, x, y) { Some(Cible::Rang(n)) => { f.choisir(n, false, false); f.lancer(h); } Some(_) => { let _ = SendMessageW(h, WM_LBUTTONDOWN, w, l); } None => {} } }
         WM_MBUTTONUP => match cible(f, x, y) {
             Some(Cible::Onglet(i)) => { f.fermer_onglet(h, i); }
-            Some(Cible::Cote(i)) => { let p = f.cotes[i].1.clone(); f.ouvrir_onglet(h, p); }
+            Some(Cible::Cote(i)) => { let p = f.cotes[i].chemin.clone(); f.ouvrir_onglet(h, p); }
             Some(Cible::Rang(n)) => { let o = f.o(); let c = o.fiches[o.vues[n]].clone(); if c.dossier { f.ouvrir_onglet(h, c.chemin); } }
             _ => {}
         },
@@ -618,13 +771,13 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             let ici = f.o().chemin.clone();
             let dest = match cible(f, p.x, p.y) {
                 Some(Cible::Rang(n)) => { let o = f.o(); let c = &o.fiches[o.vues[n]]; if c.dossier && !v.contains(&c.chemin) { c.chemin.clone() } else { ici } }
-                Some(Cible::Cote(i)) => f.cotes[i].1.clone(),
+                Some(Cible::Cote(i)) => f.cotes[i].chemin.clone(),
                 _ => ici,
             };
-            deplacer_ou_copier(h, v, dest);
+            if dest == Path::new(CORBEILLE) { coque::executer_a_cote(Operation::Corbeille(v), h, CHANGE); } else { deplacer_ou_copier(h, v, dest); }
         }
         WM_DPICHANGED => { let n = &*(l.0 as *const RECT); let _ = SetWindowPos(h, None, n.left, n.top, n.right - n.left, n.bottom - n.top, SWP_NOZORDER | SWP_NOACTIVATE); redessiner(h); }
-        WM_SIZE => { f.valider(h, false); redessiner(h); }
+        WM_SIZE => { f.valider(h, false); f.defiler(h, 0); redessiner(h); }
         // « 1 » : un disque ou une cle vient d'etre branche ou retire.
         WM_DEVICECHANGE => { f.cotes = cotes(); if f.o().chemin.as_os_str().is_empty() { f.charger(h); } redessiner(h); }
         WM_DESTROY => PostQuitMessage(0),
@@ -632,37 +785,38 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     }
     LRESULT(0)
 }
-fn cotes() -> Vec<(String, PathBuf)> {
-    let mut v = vec![("Ce PC".to_string(), PathBuf::new())];
-    for (n, id) in [("Dossier personnel", &FOLDERID_Profile), ("Bureau", &FOLDERID_Desktop), ("Téléchargements", &FOLDERID_Downloads), ("Documents", &FOLDERID_Documents), ("Images", &FOLDERID_Pictures), ("Musique", &FOLDERID_Music), ("Vidéos", &FOLDERID_Videos)] {
-        if let Some(p) = coque::dossier_connu(id) { v.push((n.into(), p)); }
+fn cotes() -> Vec<Cote> {
+    let mut v = vec![];
+    for (n, symbole, id) in [("Dossier personnel", MAISON, &FOLDERID_Profile), ("Bureau", ECRAN, &FOLDERID_Desktop), ("Téléchargements", RECU, &FOLDERID_Downloads), ("Documents", PAPIER, &FOLDERID_Documents), ("Images", PHOTO, &FOLDERID_Pictures), ("Musique", MUSIQUE, &FOLDERID_Music), ("Vidéos", FILM, &FOLDERID_Videos)] {
+        if let Some(chemin) = coque::dossier_connu(id) { v.push(Cote { nom: n.into(), chemin, symbole, titre: v.is_empty().then_some("Favoris") }); }
     }
-    v.extend(lecteurs().into_iter().map(|f| (f.nom, f.chemin)));
+    v.push(Cote { nom: "Ce PC".into(), chemin: PathBuf::new(), symbole: ORDI, titre: Some("Emplacements") });
+    v.extend(lecteurs().into_iter().map(|f| Cote { nom: f.nom, chemin: f.chemin, symbole: DISQUE, titre: None }));
+    v.push(Cote { nom: "Corbeille".into(), chemin: CORBEILLE.into(), symbole: POUBELLE, titre: None });
     v
 }
-pub fn fenetre(depart: Option<PathBuf>) {
+/// `choisir` : montrer le dossier parent, avec cet element selectionne.
+pub fn fenetre(depart: Option<PathBuf>, choisir: bool) {
     unsafe {
         let _ = OleInitialize(None);
+        demarrer();
+        let (demandes, recues) = std::sync::mpsc::channel();
+        let vue_icones = reg_lire(windows::Win32::System::Registry::HKEY_CURRENT_USER, CLE, "Vue").as_deref() == Some("icones");
         let mut p = depart.unwrap_or_default();
         // « C: » seul designerait le dossier courant de ce disque.
         if p.as_os_str().len() == 2 { p.push("\\"); }
-        if p.is_file() { p = p.parent().map(Path::to_path_buf).unwrap_or_default(); }
-        let f = Fenetre { onglets: vec![onglet(p)], actif: 0, tri: (Tri::Nom, false), caches: false, jeton: 0, veille: Arc::new(AtomicUsize::new(0)), cotes: cotes(), icones: HashMap::new(), champ: HWND::default(), genre: None, survol: None, glisse: None, a_reduire: None, suivi: false };
+        let mut viser = None;
+        if (choisir && p.exists()) || p.is_file() { if let Some(q) = p.parent().map(Path::to_path_buf) { viser = Some(std::mem::replace(&mut p, q)); } }
+        let f = Fenetre { onglets: vec![onglet(p)], actif: 0, tri: (Tri::Nom, false), caches: false, jeton: 0, veille: Arc::new(AtomicUsize::new(0)), cotes: cotes(), icones: HashMap::new(), grandes: HashMap::new(), demandes, calque: None, vue_icones, champ: HWND::default(), genre: None, survol: None, glisse: None, a_reduire: None, suivi: false };
         let h = creer(Forme { classe: "CoquilleFichiers", titre: "Fichiers", ex: WS_EX_ACCEPTFILES, style: WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, cadre: RECT { left: CW_USEDEFAULT, top: CW_USEDEFAULT, right: CW_USEDEFAULT + 1000, bottom: CW_USEDEFAULT + 640 }, double_clic: true }, procedure, f);
-        // Centree entre la barre et le Dock, decalee pour ne pas couvrir la precedente.
-        let mut t = RECT::default();
-        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut t as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-        let (l, ht) = (ech(h, 1000).min(t.right - t.left - 20), ech(h, 640).min(t.bottom - t.top - 20));
-        let d = (std::process::id() / 4 % 5) as i32 * ech(h, 14);
-        let _ = SetWindowPos(h, None, ((t.left + t.right - l) / 2 + d).min(t.right - l), ((t.top + t.bottom - ht) / 2 + d).min(t.bottom - ht), l, ht, SWP_NOZORDER | SWP_FRAMECHANGED);
-        habiller(h);
-        // Un pixel de cadre suffit pour garder l'ombre de Windows.
-        let _ = windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea(h, &windows::Win32::UI::Controls::MARGINS { cyTopHeight: 1, ..Default::default() });
+        atelier(h, recues);
+        centrer(h, 1000, 640);
         let champ = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), None, WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 10, 10, h, None, None, None).unwrap_or_default();
         let _ = SetWindowSubclass(champ, Some(procedure_champ), 1, 0);
         let _ = SHAutoComplete(champ, SHACF_FILESYS_DIRS);
         let f = etat::<Fenetre>(h).unwrap();
         f.champ = champ;
+        f.o().viser = viser;
         f.charger(h);
         let _ = ShowWindow(h, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(h);
@@ -674,7 +828,7 @@ pub fn fenetre(depart: Option<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn f(nom: &str, dossier: bool, taille: u64) -> Fiche { Fiche { nom: nom.into(), chemin: nom.into(), dossier, taille, date: taille, cache: false } }
+    fn f(nom: &str, dossier: bool, taille: u64) -> Fiche { Fiche { nom: nom.into(), chemin: nom.into(), dossier, taille, date: taille, cache: false, origine: String::new() } }
     #[test]
     fn tri_humain() {
         let mut v = vec![f("photo 10", false, 1), f("photo 2", false, 5), f("zoo", true, 0), f("Abri", true, 0)];
@@ -682,6 +836,12 @@ mod tests {
         assert_eq!(v.iter().map(|x| x.nom.as_str()).collect::<Vec<_>>(), ["Abri", "zoo", "photo 2", "photo 10"]);
         trier(&mut v, (Tri::Taille, true));
         assert_eq!(v[2].nom, "photo 2");
+    }
+    #[test]
+    fn defilement() {
+        // 23 elements par 5, 2 lignes visibles : 5 lignes, donc on s'arrete a la quatrieme.
+        assert_eq!([defiler(0, 23, 5, 10, 1), defiler(10, 23, 5, 10, 9), defiler(5, 23, 5, 10, -3), defiler(7, 23, 5, 10, 0), defiler(3, 2, 1, 10, 3)], [5, 15, 0, 5, 0]);
+        assert_eq!([titre(Path::new("")), titre(Path::new(CORBEILLE)), titre(Path::new(r"C:\Users\moi"))], ["Ce PC", "Corbeille", "moi"]);
     }
     #[test]
     fn tailles() {
