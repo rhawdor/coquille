@@ -15,6 +15,7 @@ struct Apercu { vues: Vec<Vue>, choix: usize, debut: Instant }
 /// Range des fenetres de toutes formes, a la meme echelle, la plus grande possible.
 fn ranger(tailles: &[(i32, i32)], zone: RECT, ecart: i32, titre: i32) -> Vec<RECT> {
     let n = tailles.len();
+    if n == 0 { return vec![]; }
     let (zl, zh) = ((zone.right - zone.left) as f32, (zone.bottom - zone.top) as f32);
     let mut mieux: (f32, usize) = (0.0, 1);
     let coupe = |rangs: usize| (0..rangs).map(move |r| (r * n / rangs, (r + 1) * n / rangs));
