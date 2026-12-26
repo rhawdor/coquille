@@ -42,11 +42,12 @@ Start-Sleep 3; Image '1-bureau'
 $n = New-Object System.Windows.Forms.NotifyIcon
 $n.Icon = [System.Drawing.SystemIcons]::Shield; $n.Text = 'Essai de plateau'; $n.Visible = $true
 $n.ShowBalloonTip(5000, 'Bonjour', 'Une notification classique, avec des accents : été.', 'Info')
-Start-Process notepad; Start-Process $Exe -ArgumentList '--fichiers', 'C:\Windows'
+Start-Process notepad; Start-Sleep 3; Start-Process $Exe -ArgumentList '--fichiers', 'C:\Windows'
 Start-Sleep 4; Image '2-fenetres'
 # Clic sur le deuxieme bouton de la barre : le Bloc-notes doit passer devant et etre surligne.
-[void][W]::SetCursorPos(250, [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Height - 20)
+[void][W]::SetCursorPos(340, [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Height - 20)
 [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 2; Image '2b-clic'
+Write-Host "Devant : $((Get-Process -Id ([W]::Devant())).ProcessName)"
 Verifier 'un clic dans la barre active la fenetre' ((Get-Process -Id ([W]::Devant())).ProcessName -match 'notepad')
 [W]::Touches(0x5B); Start-Sleep 2; Image '3-menu'
 [System.Windows.Forms.SendKeys]::SendWait('power'); Start-Sleep 1; Image '3b-recherche'
