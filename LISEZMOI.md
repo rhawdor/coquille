@@ -24,3 +24,6 @@ Double-cliquer sur `coquille.exe` : **Essayer** (rien n'est installé), **Instal
 
 ## Organisation
 `session.rs` gardien et raccourcis · `barre.rs` barre du haut et suivi des fenêtres · `dock.rs` Dock · `apercu.rs` vue des fenêtres · `lisse.rs` dessin transparent · `plateau.rs` zone système · `menu.rs` recherche · `bureau.rs` bureau · `fichiers.rs` fichiers · `coque.rs` fonctions du Shell Windows · `systeme.rs` démarrage, son, alimentation, installation · `wifi.rs` Wi-Fi.
+
+## Licence
+[MIT](LICENSE).
