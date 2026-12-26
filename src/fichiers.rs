@@ -479,6 +479,8 @@ impl Fenetre {
         }
         c.ecrire(&t, (lf - e(260.0), hf - e(PIED as f32), e(246.0), e(PIED as f32)), e(11.5), false, GRIS, Sens::Droite);
         self.calque = Some(c);
+        // Pour les essais.
+        unsafe { let _ = SetPropW(h, w!("CoquilleChoix"), HANDLE(self.onglets[self.actif].choisies.len() as *mut _)); }
     }
     fn montrer_en(&mut self, h: HWND, icones: bool) {
         self.vue_icones = icones;

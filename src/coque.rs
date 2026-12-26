@@ -37,6 +37,16 @@ pub fn dossier_connu(id: &windows::core::GUID) -> Option<PathBuf> {
 pub type Pixels = (Vec<u32>, i32, i32);
 /// Grande icone, ou apercu du contenu pour une photo ou une video. Peut etre lent : a appeler d'un fil a part.
 pub fn vignette(chemin: &std::ffi::OsStr, t: i32, icone: bool) -> Option<Pixels> {
+    let v = lire_vignette(chemin, t, icone)?;
+    // Windows entoure d'un cadre les vieilles icones trop petites ; a 48 pixels, elles viennent sans.
+    if icone && t > 48 && encadree(&v) { return lire_vignette(chemin, 48, true).or(Some(v)); }
+    Some(v)
+}
+fn encadree((px, l, h): &Pixels) -> bool {
+    let a = |x: i32, y: i32| px[(y * l + x) as usize] >> 24;
+    *l > 16 && *h > 16 && [(0, 0), (l - 1, 0), (0, h - 1), (l - 1, h - 1)].iter().all(|(x, y)| a(*x, *y) > 0) && [(3, 3), (l - 4, 3), (3, h - 4), (l - 4, h - 4)].iter().all(|(x, y)| a(*x, *y) == 0)
+}
+fn lire_vignette(chemin: &std::ffi::OsStr, t: i32, icone: bool) -> Option<Pixels> {
     use windows::Win32::Graphics::Gdi::*;
     let c = large(chemin);
     unsafe {
@@ -82,6 +92,8 @@ pub fn lire_corbeille() -> windows::core::Result<Vec<Jete>> {
     jetes(|i, chemin| unsafe {
         let texte = |p: windows::core::PWSTR| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s };
         let mut nom = i.GetDisplayName(SIGDN_NORMALDISPLAY).map(texte).unwrap_or_default();
+        // Selon les Windows, ce nom est parfois le chemin d'origine en entier.
+        if let Some((_, fin)) = nom.rsplit_once('\\') { nom = fin.to_string(); }
         // Windows peut cacher les extensions ; le nom de stockage, lui, les garde.
         if let Some(x) = chemin.extension().map(|x| format!(".{}", x.to_string_lossy())) { if !nom.to_lowercase().ends_with(&x.to_lowercase()) { nom += &x; } }
         let k = i.cast::<IShellItem2>().ok();

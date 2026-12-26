@@ -126,6 +126,7 @@ impl Grille {
                 let p = Box::into_raw(Box::new(p));
                 if PostMessageW(HWND(h as *mut _), IMAGE, WPARAM(i), LPARAM(p as isize)).is_err() { drop(Box::from_raw(p)); }
             }
+            windows::Win32::System::Com::CoUninitialize();
         });
     }
 }

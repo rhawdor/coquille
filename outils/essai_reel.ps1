@@ -78,12 +78,15 @@ Verifier 'Echap referme la vue' (-not [W]::Visible('CoquilleApercu'))
 [W]::Touches(0x5B, 0x41); Start-Sleep 1; Image '3c-centre'
 Verifier 'Win+A ouvre le centre de controle' ([W]::Visible('CoquilleCentre'))
 [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1
+function Memoire($quand) { $q = [W]::Proprio('CoquilleDock'); "session : {0:N1} Mo prives, $quand" -f ((Get-Process -Id $q).PrivateMemorySize64 / 1MB) }
+Memoire 'avant la grille'
 Cliquer ($milieu - 112) ($ecran.Height - 40); Start-Sleep 2; Image '3d-applis'
 Verifier 'le Dock ouvre la grille des applis' ([W]::Visible('CoquilleGrille'))
 [System.Windows.Forms.SendKeys]::SendWait('note'); Start-Sleep 1; Image '3e-applis-recherche'
 [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep -Milliseconds 400; [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1
 Verifier 'Echap referme la grille' (-not [W]::Visible('CoquilleGrille'))
-Start-Process $Exe -ArgumentList '--reglages', 'programmes'; Start-Sleep 3; Image '3f-reglages'
+Memoire 'apres la grille'
+Start-Process $Exe -ArgumentList '--reglages', 'programmes'; Start-Sleep 3; Memoire 'un peu plus tard'; Image '3f-reglages'
 Start-Process $Exe -ArgumentList '--reglages', 'reseau'; Start-Sleep 2; Image '3g-reseau'
 
 $avant = @(Get-Process coquille).Count
@@ -107,8 +110,12 @@ Start-Sleep 1; Image '4-corbeille'
 Detour 'dossier' 'CoquilleFichiers' 'System32' { Start-Process explorer.exe 'C:\Windows\System32' }
 Detour 'fichier a montrer' 'CoquilleFichiers' 'Windows' { Start-Process explorer.exe '/select,C:\Windows\win.ini' }
 Start-Sleep 1; Image '4b-choisi'
+$choix = { [int][W]::GetProp([W]::FindWindow('CoquilleFichiers', $null), 'CoquilleChoix') -eq 1 }
+Verifier 'le fichier a montrer est choisi' (Attendre 4 $choix)
 Detour 'montrer dans le dossier, depuis une appli' 'CoquilleFichiers' 'Windows' { Write-Host "  code $([W]::Montrer('C:\Windows\win.ini'))" }
+Verifier 'et choisi aussi depuis une appli' (Attendre 4 $choix)
 Detour 'ouverture d''un dossier, depuis une appli' 'CoquilleFichiers' 'Fonts' { Start-Process 'C:\Windows\Fonts' }
+Cliquer ($milieu - 56) ($ecran.Height - 40); [System.Windows.Forms.SendKeys]::SendWait('^1'); Start-Sleep 3; Image '4c-icones'; [System.Windows.Forms.SendKeys]::SendWait('^2')
 Detour 'panneau de configuration' 'CoquilleReglages' 'Réglages' { Start-Process control.exe }
 Detour 'programmes installes' 'CoquilleReglages' 'Réglages' { Start-Process appwiz.cpl }
 Verifier 'la barre reste a Coquille' ((Barre) -eq 'coquille')

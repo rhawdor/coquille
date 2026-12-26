@@ -115,7 +115,12 @@ pub unsafe extern "system" fn creation(_: HWINEVENTHOOK, _: u32, h: HWND, objet:
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let h = HWND(h as *mut _);
         let v = ligne_recente(h).and_then(|l| analyser(&sans_programme(&l))).or_else(|| {
-            for _ in 0..25 { std::thread::sleep(std::time::Duration::from_millis(120)); if let Some(v) = lieu(h) { return Some(v); } if !IsWindow(h).as_bool() { break; } }
+            for _ in 0..25 { std::thread::sleep(std::time::Duration::from_millis(120)); match lieu(h) {
+                // Le fichier a montrer est choisi un peu apres l'arrivee dans le dossier.
+                Some(d @ Vers::Dossier(_)) => { for _ in 0..6 { std::thread::sleep(std::time::Duration::from_millis(100)); if let Some(c @ Vers::Choisir(_)) = lieu(h) { return Some(c); } } return Some(d); }
+                None if IsWindow(h).as_bool() => {}
+                v => return v,
+            } }
             None
         });
         v.unwrap_or(Vers::Dossier(PathBuf::new())).aller();

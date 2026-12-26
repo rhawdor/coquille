@@ -1,7 +1,7 @@
 //! La session : gardien, crochets clavier, et assemblage de l'interface.
 use crate::{barre, bureau, commun::*, menu, systeme};
 use std::os::windows::io::AsRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::*;
@@ -17,6 +17,8 @@ const RETOUR: i32 = 10;
 
 static BARRE: AtomicIsize = AtomicIsize::new(0);
 static WIN_SEULE: AtomicBool = AtomicBool::new(false);
+/// Raccourcis que Windows garde pour lui (un bit par numero) : ceux-la passent par le crochet clavier.
+static RESERVES: AtomicU32 = AtomicU32::new(0);
 
 /// La touche Windows seule ouvre le menu ; combinee, elle reste aux raccourcis.
 unsafe extern "system" fn clavier(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -24,6 +26,13 @@ unsafe extern "system" fn clavier(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
         let win = k.vkCode == VK_LWIN.0 as u32 || k.vkCode == VK_RWIN.0 as u32;
         let bas = w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN;
+        if bas && !win && (GetAsyncKeyState(VK_LWIN.0 as i32) | GetAsyncKeyState(VK_RWIN.0 as i32)) < 0 && [VK_SHIFT, VK_CONTROL, VK_MENU].iter().all(|t| GetAsyncKeyState(t.0 as i32) >= 0) {
+            if let Some((n, _)) = TOUCHES.iter().find(|(n, t)| *t == k.vkCode && RESERVES.load(Ordering::Relaxed) >> n & 1 == 1) {
+                WIN_SEULE.store(false, Ordering::Relaxed);
+                let _ = PostMessageW(HWND(BARRE.load(Ordering::Relaxed) as *mut _), WM_HOTKEY, WPARAM(*n as usize), LPARAM(0));
+                return LRESULT(1);
+            }
+        }
         if win && bas { WIN_SEULE.store(true, Ordering::Relaxed); }
         else if win && WIN_SEULE.swap(false, Ordering::Relaxed) { let _ = PostMessageW(HWND(BARRE.load(Ordering::Relaxed) as *mut _), barre::BASCULER_MENU, WPARAM(0), LPARAM(0)); }
         else if bas { WIN_SEULE.store(false, Ordering::Relaxed); }
@@ -90,7 +99,7 @@ pub fn session(demarrage: bool) {
         let b = barre::creer_barre(m);
         BARRE.store(b.0 as isize, Ordering::Relaxed);
         systeme::session_prete();
-        for (n, t) in TOUCHES { let _ = RegisterHotKey(b, n as i32, MOD_WIN | MOD_NOREPEAT, t); }
+        for (n, t) in TOUCHES { if RegisterHotKey(b, n as i32, MOD_WIN | MOD_NOREPEAT, t).is_err() { RESERVES.fetch_or(1 << n, Ordering::Relaxed); } }
         for i in 0..9 { let _ = RegisterHotKey(b, 20 + i, MOD_WIN | MOD_NOREPEAT, b'1' as u32 + i as u32); }
         let crochet = SetWindowsHookExW(WH_KEYBOARD_LL, Some(clavier), None, 0);
         if demarrage { systeme::lancer_demarrage(); }
