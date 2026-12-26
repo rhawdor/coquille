@@ -12,6 +12,8 @@ public class W {
   [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr e);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  public static uint Devant() { uint p = 0; GetWindowThreadProcessId(GetForegroundWindow(), out p); return p; }
   public static uint Proprio(string c) { uint p = 0; GetWindowThreadProcessId(FindWindow(c, null), out p); return p; }
   public static void Touches(params byte[] k) { foreach (var x in k) keybd_event(x,0,0,UIntPtr.Zero); Array.Reverse(k); foreach (var x in k) keybd_event(x,0,2,UIntPtr.Zero); }
 }
@@ -42,8 +44,12 @@ $n.Icon = [System.Drawing.SystemIcons]::Shield; $n.Text = 'Essai de plateau'; $n
 $n.ShowBalloonTip(5000, 'Bonjour', 'Une notification classique, avec des accents : été.', 'Info')
 Start-Process notepad; Start-Process $Exe -ArgumentList '--fichiers', 'C:\Windows'
 Start-Sleep 4; Image '2-fenetres'
-[W]::Touches(0x5B); Start-Sleep 2
-[System.Windows.Forms.SendKeys]::SendWait('par'); Start-Sleep 1; Image '3-menu'
+# Clic sur le deuxieme bouton de la barre : le Bloc-notes doit passer devant et etre surligne.
+[void][W]::SetCursorPos(250, [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Height - 20)
+[W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 2; Image '2b-clic'
+Verifier 'un clic dans la barre active la fenetre' ((Get-Process -Id ([W]::Devant())).ProcessName -match 'notepad')
+[W]::Touches(0x5B); Start-Sleep 2; Image '3-menu'
+[System.Windows.Forms.SendKeys]::SendWait('power'); Start-Sleep 1; Image '3b-recherche'
 [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1
 
 $avant = @(Get-Process coquille).Count

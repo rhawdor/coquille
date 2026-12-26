@@ -246,9 +246,9 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     redessiner(h);
     LRESULT(0)
 }
-/// L'appli Parametres est liee a explorer : on propose les outils classiques, qui marchent sans lui.
+/// L'appli Parametres est liee a explorer : sans lui elle demarre sans rien afficher. On propose les outils classiques.
 fn reglages(h: HWND) {
-    let l = [("Panneau de configuration", "control.exe"), ("Paramètres Windows (selon la version)", "ms-settings:"), ("Affichage", "desk.cpl"), ("Son", "mmsys.cpl"), ("Réseau", "ncpa.cpl"), ("Programmes installés", "appwiz.cpl"), ("Périphériques", "devmgmt.msc"), ("Gestionnaire des tâches", "taskmgr.exe")];
+    let l = [("Panneau de configuration", "control.exe"), ("Affichage", "desk.cpl"), ("Son", "mmsys.cpl"), ("Réseau", "ncpa.cpl"), ("Programmes installés", "appwiz.cpl"), ("Périphériques", "devmgmt.msc"), ("Gestionnaire des tâches", "taskmgr.exe")];
     let noms: Vec<&str> = l.iter().map(|x| x.0).collect();
     if let Some(i) = crate::commun::menu(h, &noms) { if !ouvrir(l[i].1, "") { message(h, "Cet outil n’est pas disponible sur ce Windows.", MB_ICONINFORMATION); } }
 }

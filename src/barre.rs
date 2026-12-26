@@ -8,6 +8,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -15,6 +16,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const HAUTEUR: i32 = 44;
 pub const BASCULER_MENU: u32 = WM_APP + 1;
+const PREMIER_PLAN: u32 = WM_APP + 3;
+static FENETRE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Le crochet du Shell oublie certains changements de fenetre active ; celui-ci, non.
+unsafe extern "system" fn premier_plan(_: HWINEVENTHOOK, _: u32, h: HWND, _: i32, _: i32, _: u32, _: u32) {
+    let _ = PostMessageW(HWND(FENETRE.load(std::sync::atomic::Ordering::Relaxed) as *mut _), PREMIER_PLAN, WPARAM(0), LPARAM(h.0 as isize));
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Zone { Demarrer, Fenetre(isize), Plateau(usize), Reseau, Volume, Batterie, Horloge, Bureau }
@@ -285,6 +293,7 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         WM_RBUTTONUP => { let z = zone(b); clic_droit(h, b, z); }
         WM_HOTKEY => crate::session::raccourci(w.0 as i32, h, b.menu),
         BASCULER_MENU => menu::basculer(b.menu),
+        PREMIER_PLAN => { b.active = l.0; b.laisser_passer(h); b.actualiser_taches(); if let Some(t) = b.taches.iter_mut().find(|t| t.h == l.0) { t.appelle = false; } redessiner(h); }
         crate::session::BUREAU => b.bureau(),
         crate::session::NUMERO => if let Some(t) = b.taches.get(w.0) { activer(HWND(t.h as *mut _)); },
         WM_DISPLAYCHANGE => placer(h, b),
@@ -328,6 +337,9 @@ pub fn creer_barre(menu: HWND) -> HWND {
         let _ = ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, None);
         let b = etat::<Barre>(h).unwrap();
         b.mesurer(); b.actualiser_taches(); placer(h, b);
+        FENETRE.store(h.0 as isize, std::sync::atomic::Ordering::Relaxed);
+        // 3 : changement de premier plan. Sans injection dans les autres programmes.
+        SetWinEventHook(3, 3, None, Some(premier_plan), 0, 0, 0);
         let _ = RegisterShellHookWindow(h);
         SetTimer(h, 1, 1000, None);
         // Les programmes deja ouverts renvoient alors leur icone.
