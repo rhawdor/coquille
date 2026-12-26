@@ -33,6 +33,9 @@ if ((Barre) -ne 'explorer') { Start-Process explorer.exe; [void](Attendre 20 { (
 Write-Host "Barre au depart : $(Barre)"; Image '0-avant'
 Get-Process explorer -ErrorAction SilentlyContinue | ForEach-Object { "explorer : {0:N1} Mo prives" -f ($_.PrivateMemorySize64 / 1MB) }
 
+$bn = Start-Process notepad -PassThru; Start-Sleep 2
+$chemin = (Get-Process notepad | Select-Object -First 1).Path; Get-Process notepad | Stop-Process -Force
+New-Item 'HKCU:\Software\Coquille' -Force | Out-Null; Set-ItemProperty 'HKCU:\Software\Coquille' Dock $chemin
 Start-Process $Exe -ArgumentList '--garde', '--essai'
 Verifier 'Coquille prend la barre' (Attendre 20 { (Barre) -eq 'coquille' })
 Verifier 'Coquille tient le bureau' (Attendre 5 { $p = [W]::Proprio('Progman'); $p -and (Get-Process -Id $p).ProcessName -eq 'coquille' })
@@ -44,13 +47,18 @@ $n.Icon = [System.Drawing.SystemIcons]::Shield; $n.Text = 'Essai de plateau'; $n
 $n.ShowBalloonTip(5000, 'Bonjour', 'Une notification classique, avec des accents : été.', 'Info')
 Start-Process notepad; Start-Sleep 3; Start-Process $Exe -ArgumentList '--fichiers', 'C:\Windows'
 Start-Sleep 4; Image '2-fenetres'
-# Clic sur le deuxieme bouton de la barre : le Bloc-notes doit passer devant et etre surligne.
-[void][W]::SetCursorPos(340, [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Height - 20)
-[W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 2; Image '2b-clic'
+# Dock : Applications, Fichiers, Bloc-notes (epingle), Terminal, Corbeille. Le Bloc-notes est donc au centre.
+$ecran = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+[void][W]::SetCursorPos($ecran.Width / 2 - 30, $ecran.Height - 40); Start-Sleep -Milliseconds 300
+[void][W]::SetCursorPos($ecran.Width / 2, $ecran.Height - 40); Start-Sleep 1; Image '2a-dock'
+[W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 1
+[void][W]::SetCursorPos($ecran.Width / 2, 300); Start-Sleep 1; Image '2b-clic'
 Write-Host "Devant : $((Get-Process -Id ([W]::Devant())).ProcessName)"
-Verifier 'un clic dans la barre active la fenetre' ((Get-Process -Id ([W]::Devant())).ProcessName -match 'notepad')
+Verifier 'un clic dans le Dock active la fenetre' ((Get-Process -Id ([W]::Devant())).ProcessName -match 'notepad')
 [W]::Touches(0x5B); Start-Sleep 2; Image '3-menu'
 [System.Windows.Forms.SendKeys]::SendWait('power'); Start-Sleep 1; Image '3b-recherche'
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1
+[void][W]::SetCursorPos(25, 14); [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 1; Image '3c-menu'
 [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1
 
 $avant = @(Get-Process coquille).Count

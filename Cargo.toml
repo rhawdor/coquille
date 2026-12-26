@@ -1,6 +1,6 @@
 [package]
 name = "coquille"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Remplaçant complet et léger de l'interface Windows"
 publish = false

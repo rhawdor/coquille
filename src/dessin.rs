@@ -10,13 +10,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const fn rvb(c: u32) -> COLORREF {
     COLORREF((c >> 16) & 0xff | c & 0xff00 | (c & 0xff) << 16)
 }
-pub const FOND: COLORREF = rvb(0x16191f);
-pub const PANNEAU: COLORREF = rvb(0x1e222a);
-pub const SURVOL: COLORREF = rvb(0x2b313c);
-pub const CHOISI: COLORREF = rvb(0x2f4a5c);
+pub const FOND: COLORREF = rvb(0x1c1c1e);
+pub const PANNEAU: COLORREF = rvb(0x28282b);
+pub const SURVOL: COLORREF = rvb(0x3a3a3e);
+pub const CHOISI: COLORREF = rvb(0x1f5fbf);
 pub const ACCENT: COLORREF = rvb(0x5cc8c0);
-pub const TEXTE: COLORREF = rvb(0xeceff4);
-pub const DISCRET: COLORREF = rvb(0x9aa4b2);
+pub const TEXTE: COLORREF = rvb(0xf2f2f7);
+pub const DISCRET: COLORREF = rvb(0xa1a1aa);
 pub const ALERTE: COLORREF = rvb(0xe0a050);
 
 pub const GAUCHE: DRAW_TEXT_FORMAT = DT_LEFT;
@@ -66,6 +66,29 @@ impl Toile {
             SetBkMode(self.dc, TRANSPARENT); SetTextColor(self.dc, c);
             DrawTextW(self.dc, &mut t, &mut r, f);
             SelectObject(self.dc, a);
+        }
+    }
+    pub fn mesure(&self, s: &str, taille: i32, gras: bool) -> i32 {
+        let t: Vec<u16> = s.encode_utf16().collect();
+        let mut z = SIZE::default();
+        unsafe {
+            let a = SelectObject(self.dc, police(taille, gras));
+            let _ = GetTextExtentPoint32W(self.dc, &t, &mut z);
+            SelectObject(self.dc, a);
+        }
+        z.cx
+    }
+    /// Une petite loupe, dans un carre de cote `t`.
+    pub fn loupe(&self, x: i32, y: i32, t: i32, c: COLORREF) {
+        unsafe {
+            let p = CreatePen(PS_SOLID, (t / 8).max(1), c);
+            let (ap, ab) = (SelectObject(self.dc, p), SelectObject(self.dc, GetStockObject(NULL_BRUSH)));
+            let d = t * 3 / 4;
+            let _ = Ellipse(self.dc, x, y, x + d, y + d);
+            let _ = MoveToEx(self.dc, x + d * 6 / 7, y + d * 6 / 7, None);
+            let _ = LineTo(self.dc, x + t, y + t);
+            SelectObject(self.dc, ap); SelectObject(self.dc, ab);
+            let _ = DeleteObject(p);
         }
     }
     pub fn icone(&self, i: isize, x: i32, y: i32, t: i32) {

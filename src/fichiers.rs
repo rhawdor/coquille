@@ -21,6 +21,7 @@ const COTE: i32 = 190;
 const ENTETE: i32 = 112;
 const RANG: i32 = 28;
 const PIED: i32 = 26;
+const FEUX: i32 = 84;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fiche { pub nom: String, pub chemin: PathBuf, pub dossier: bool, pub taille: u64, pub date: u64, pub cache: bool }
@@ -36,7 +37,7 @@ struct Fenetre {
     cotes: Vec<(String, PathBuf)>, icones: HashMap<String, isize>, champ: HWND, genre: Option<Champ>, survol: Option<Cible>, glisse: Option<(i32, i32)>, a_reduire: Option<usize>, suivi: bool,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Cible { Onglet(usize), FermerOnglet(usize), Plus, Retour, Suite, Parent, Chemin, Cote(usize), Colonne(Tri), Rang(usize), Vide }
+enum Cible { Feu(usize), Onglet(usize), FermerOnglet(usize), Plus, Retour, Suite, Parent, Chemin, Cote(usize), Colonne(Tri), Rang(usize), Vide }
 
 fn onglet(chemin: PathBuf) -> Onglet {
     Onglet { chemin, avant: vec![], apres: vec![], fiches: vec![], vues: vec![], choisies: HashSet::new(), curseur: 0, ancre: 0, haut: 0, filtre: String::new(), erreur: String::new(), charge: true, viser: None }
@@ -263,13 +264,14 @@ impl Fenetre {
     fn zones(&self, h: HWND, l: i32, ht: i32) -> Vec<(RECT, Cible)> {
         let e = |v| ech(h, v);
         let mut z = vec![];
-        let lo = ((l - e(44)) / self.onglets.len() as i32).min(e(200));
+        for i in 0..3 { z.push((cadre(e(11 + i as i32 * 20), e(9), e(20), e(20)), Cible::Feu(i))); }
+        let lo = ((l - e(FEUX + 90)) / self.onglets.len() as i32).min(e(200));
         for i in 0..self.onglets.len() {
-            let x = e(4) + i as i32 * lo;
+            let x = e(FEUX) + i as i32 * lo;
             z.push((cadre(x + lo - e(26), e(8), e(20), e(20)), Cible::FermerOnglet(i)));
             z.push((cadre(x, e(4), lo - e(4), e(30)), Cible::Onglet(i)));
         }
-        z.push((cadre(e(4) + self.onglets.len() as i32 * lo, e(4), e(30), e(30)), Cible::Plus));
+        z.push((cadre(e(FEUX) + self.onglets.len() as i32 * lo, e(4), e(30), e(30)), Cible::Plus));
         for (i, c) in [Cible::Retour, Cible::Suite, Cible::Parent].into_iter().enumerate() { z.push((cadre(e(8 + i as i32 * 36), e(42), e(32), e(32)), c)); }
         z.push((cadre(e(122), e(42), l - e(134), e(32)), Cible::Chemin));
         for i in 0..self.cotes.len() { z.push((cadre(e(6), e(ENTETE - 30 + i as i32 * 30), e(COTE - 12), e(28)), Cible::Cote(i))); }
@@ -298,6 +300,12 @@ impl Fenetre {
                     let n = if p.as_os_str().is_empty() { "Ce PC".into() } else { p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned() };
                     t.texte(&n, RECT { left: r.left + e(12), right: r.right - e(26), ..r }, if i == self.actif { TEXTE } else { DISCRET }, e(13), false, GAUCHE);
                     t.texte("×", cadre(r.right - e(24), r.top, e(20), r.bottom - r.top), DISCRET, e(15), false, CENTRE);
+                }
+                Cible::Feu(i) => {
+                    // Le signe n'apparait qu'au survol, comme une invitation.
+                    let d = cadre(r.left + e(4), r.top + e(4), e(12), e(12));
+                    t.arrondi(d, COLORREF([0x575eff, 0x2ebcfe, 0x40c828][i]), e(12));
+                    if matches!(self.survol, Some(Cible::Feu(_))) { t.texte(["×", "–", "+"][i], d, COLORREF(0x202020), e(11), true, CENTRE); }
                 }
                 Cible::FermerOnglet(_) | Cible::Vide => {}
                 Cible::Plus => fleche("+", true),
@@ -516,6 +524,27 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     match m {
         WM_PAINT => { peindre(h, |t| f.dessiner(h, t)); return LRESULT(0); }
         WM_ERASEBKGND => return LRESULT(1),
+        // Pas de barre de titre Windows : tout le cadre est a nous.
+        WM_NCCALCSIZE if w.0 != 0 => {
+            if IsZoomed(h).as_bool() {
+                // Agrandie, une fenetre deborde de la taille de son ancienne bordure.
+                let b = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+                let r = &mut (*(l.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0];
+                r.left += b; r.top += b; r.right -= b; r.bottom -= b;
+            }
+            return LRESULT(0);
+        }
+        WM_NCHITTEST => {
+            let mut p = POINT { x, y };
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(h, &mut p);
+            let b = ech(h, 5);
+            if !IsZoomed(h).as_bool() {
+                let (g, d, ht, bs) = (p.x < b, p.x >= r.right - b, p.y < b, p.y >= r.bottom - b);
+                let c = match (ht, bs, g, d) { (true, _, true, _) => HTTOPLEFT, (true, _, _, true) => HTTOPRIGHT, (_, true, true, _) => HTBOTTOMLEFT, (_, true, _, true) => HTBOTTOMRIGHT, (true, ..) => HTTOP, (_, true, ..) => HTBOTTOM, (_, _, true, _) => HTLEFT, (_, _, _, true) => HTRIGHT, _ => 0 };
+                if c != 0 { return LRESULT(c as isize); }
+            }
+            return LRESULT(if p.y < ech(h, 40) && cible(f, p.x, p.y).is_none() { HTCAPTION } else { HTCLIENT } as isize);
+        }
         LU => f.arriver(h, *Box::from_raw(l.0 as *mut Lecture)),
         CHANGE => if (w.0 == 0 || w.0 == f.jeton) && f.genre.is_none() { f.charger(h); },
         VALIDER => f.valider(h, true),
@@ -546,6 +575,7 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                     f.glisse = Some((x, y));
                 }
                 Some(Cible::Vide) => if !ctrl { f.o().choisies.clear(); },
+                Some(Cible::Feu(_)) => {}
                 Some(Cible::Onglet(i)) => if i != f.actif { f.actif = i; f.charger(h); },
                 Some(Cible::FermerOnglet(i)) => { f.fermer_onglet(h, i); return LRESULT(0); }
                 Some(Cible::Plus) => f.ouvrir_onglet(h, PathBuf::new()),
@@ -559,7 +589,13 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             }
             redessiner(h);
         }
-        WM_LBUTTONUP => { f.glisse = None; if let Some(n) = f.a_reduire.take() { f.choisir(n, false, false); redessiner(h); } }
+        WM_LBUTTONUP => {
+            f.glisse = None;
+            if let Some(Cible::Feu(i)) = cible(f, x, y) {
+                match i { 0 => { let _ = DestroyWindow(h); } 1 => { let _ = ShowWindow(h, SW_MINIMIZE); } _ => { let _ = ShowWindow(h, if IsZoomed(h).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }); } }
+                return LRESULT(0);
+            }
+            if let Some(n) = f.a_reduire.take() { f.choisir(n, false, false); redessiner(h); } }
         WM_LBUTTONDBLCLK => { f.glisse = None; f.a_reduire = None; match cible(f, x, y) { Some(Cible::Rang(n)) => { f.choisir(n, false, false); f.lancer(h); } Some(_) => { let _ = SendMessageW(h, WM_LBUTTONDOWN, w, l); } None => {} } }
         WM_MBUTTONUP => match cible(f, x, y) {
             Some(Cible::Onglet(i)) => { f.fermer_onglet(h, i); }
@@ -613,8 +649,15 @@ pub fn fenetre(depart: Option<PathBuf>) {
         if p.is_file() { p = p.parent().map(Path::to_path_buf).unwrap_or_default(); }
         let f = Fenetre { onglets: vec![onglet(p)], actif: 0, tri: (Tri::Nom, false), caches: false, jeton: 0, veille: Arc::new(AtomicUsize::new(0)), cotes: cotes(), icones: HashMap::new(), champ: HWND::default(), genre: None, survol: None, glisse: None, a_reduire: None, suivi: false };
         let h = creer(Forme { classe: "CoquilleFichiers", titre: "Fichiers", ex: WS_EX_ACCEPTFILES, style: WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, cadre: RECT { left: CW_USEDEFAULT, top: CW_USEDEFAULT, right: CW_USEDEFAULT + 1000, bottom: CW_USEDEFAULT + 640 }, double_clic: true }, procedure, f);
-        let _ = SetWindowPos(h, None, 0, 0, ech(h, 1000), ech(h, 640), SWP_NOMOVE | SWP_NOZORDER);
+        // Centree entre la barre et le Dock, decalee pour ne pas couvrir la precedente.
+        let mut t = RECT::default();
+        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut t as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        let (l, ht) = (ech(h, 1000).min(t.right - t.left - 20), ech(h, 640).min(t.bottom - t.top - 20));
+        let d = (std::process::id() / 4 % 5) as i32 * ech(h, 14);
+        let _ = SetWindowPos(h, None, ((t.left + t.right - l) / 2 + d).min(t.right - l), ((t.top + t.bottom - ht) / 2 + d).min(t.bottom - ht), l, ht, SWP_NOZORDER | SWP_FRAMECHANGED);
         habiller(h);
+        // Un pixel de cadre suffit pour garder l'ombre de Windows.
+        let _ = windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea(h, &windows::Win32::UI::Controls::MARGINS { cyTopHeight: 1, ..Default::default() });
         let champ = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), None, WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 10, 10, h, None, None, None).unwrap_or_default();
         let _ = SetWindowSubclass(champ, Some(procedure_champ), 1, 0);
         let _ = SHAutoComplete(champ, SHACF_FILESYS_DIRS);

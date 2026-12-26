@@ -1,7 +1,7 @@
 #![cfg(windows)]
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 //! Coquille : l'interface de Windows, en plus leger. Voir LISEZMOI.md.
-mod accueil; mod avis; mod barre; mod bureau; mod calcul; mod commun; mod coque; mod dessin; mod fichiers;
+mod accueil; mod avis; mod barre; mod bureau; mod calcul; mod commun; mod coque; mod dessin; mod dock; mod fichiers; mod lisse;
 mod menu; mod plateau; mod saisie; mod session; mod systeme; mod wifi;
 
 use std::path::PathBuf;

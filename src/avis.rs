@@ -1,4 +1,4 @@
-//! Bulles d'information et notifications, en bas a droite.
+//! Bulles d'information et notifications, en haut a droite.
 use crate::{commun::*, dessin::*};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{DT_EDITCONTROL, DT_NOPREFIX, DT_WORDBREAK};
@@ -35,17 +35,17 @@ impl Avis {
         habiller(a.note);
         a
     }
-    /// `bas` : haut de la barre, au-dessus de laquelle tout s'affiche.
-    pub fn notifier(&self, titre: &str, texte: &str, droite: i32, bas: i32) {
+    /// `haut` : bas de la barre, sous laquelle tout s'affiche.
+    pub fn notifier(&self, titre: &str, texte: &str, droite: i32, haut: i32) {
         let e = |v| ech(self.note, v);
         let titre = if titre.is_empty() { "Notification" } else { titre };
-        self.montrer(self.note, titre, texte, cadre(droite - e(352), bas - e(112), e(340), e(100)), 6000);
+        self.montrer(self.note, titre, texte, cadre(droite - e(352), haut + e(12), e(340), e(100)), 6000);
     }
-    pub fn bulle(&self, texte: &str, x: i32, droite: i32, bas: i32) {
+    pub fn bulle(&self, texte: &str, x: i32, droite: i32, haut: i32) {
         let e = |v| ech(self.bulle, v);
         let texte = texte.replace(['\r', '\n'], "  ");
         let l = (texte.chars().count() as i32 * e(7) + e(20)).min(e(420));
-        self.montrer(self.bulle, "", &texte, cadre((x - l / 2).clamp(0, (droite - l).max(0)), bas - e(30), l, e(24)), 4000);
+        self.montrer(self.bulle, "", &texte, cadre((x - l / 2).clamp(0, (droite - l).max(0)), haut + e(4), l, e(24)), 4000);
     }
     pub fn cacher_bulle(&self) { unsafe { let _ = ShowWindow(self.bulle, SW_HIDE); } }
     fn montrer(&self, h: HWND, titre: &str, texte: &str, r: RECT, ms: u32) {

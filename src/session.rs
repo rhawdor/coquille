@@ -48,12 +48,12 @@ pub fn raccourci(n: i32, barre: HWND, m: HWND) {
     }
 }
 /// Win + fleches : moitie gauche ou droite, agrandir, reduire.
-fn ranger(h: HWND, n: i32) {
+pub fn ranger(h: HWND, n: i32) {
     use windows::Win32::Graphics::{Dwm::*, Gdi::*};
     unsafe {
         let mut c = [0u16; 32];
         GetClassNameW(h, &mut c);
-        if h.is_invalid() || ["Progman", "Shell_TrayWnd", "CoquilleMenu"].contains(&etroit(&c).as_str()) { return; }
+        if h.is_invalid() || ["Progman", "Shell_TrayWnd", "CoquilleMenu", "CoquilleDock"].contains(&etroit(&c).as_str()) { return; }
         match n {
             9 => { let _ = ShowWindowAsync(h, SW_MAXIMIZE); return; }
             10 => { let _ = ShowWindowAsync(h, if IsZoomed(h).as_bool() { SW_RESTORE } else { SW_MINIMIZE }); return; }

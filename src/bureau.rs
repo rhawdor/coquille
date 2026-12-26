@@ -83,13 +83,13 @@ impl Bureau {
         self.choix = None;
     }
 }
-/// Place de chaque icone, en colonnes, dans l'ecran principal.
+/// Place de chaque icone, en colonnes depuis la droite, dans l'ecran principal.
 fn case(h: HWND, n: usize) -> RECT {
     let (e, v) = (etendue(), |v| ech(h, v));
     let mut t = RECT::default();
     unsafe { let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut t as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)); }
     let rangs = ((t.bottom - t.top - v(16)) / v(CASE.1)).max(1);
-    cadre(t.left - e.left + v(8) + (n as i32 / rangs) * v(CASE.0), t.top - e.top + v(8) + (n as i32 % rangs) * v(CASE.1), v(CASE.0), v(CASE.1))
+    cadre(t.right - e.left - v(8) - (n as i32 / rangs + 1) * v(CASE.0), t.top - e.top + v(8) + (n as i32 % rangs) * v(CASE.1), v(CASE.0), v(CASE.1))
 }
 fn ouvrir_objet(o: &Objet) {
     if o.special && o.nom == "Ce PC" { ouvrir_dossier(OsStr::new("")); }

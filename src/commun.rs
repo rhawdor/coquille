@@ -145,14 +145,15 @@ pub fn boucle() -> i32 {
     }
 }
 /// Menu simple : une ligne vide fait un separateur. Rend le numero choisi.
-pub fn menu(h: HWND, lignes: &[&str]) -> Option<usize> {
+pub fn menu(h: HWND, lignes: &[&str]) -> Option<usize> { menu_a(h, lignes, None) }
+pub fn menu_a(h: HWND, lignes: &[&str], ou: Option<(i32, i32)>) -> Option<usize> {
     unsafe {
         let m = CreatePopupMenu().ok()?;
         for (i, l) in lignes.iter().enumerate() {
             let t = large(l);
             let _ = if l.is_empty() { AppendMenuW(m, MF_SEPARATOR, 0, None) } else { AppendMenuW(m, MF_STRING, i + 1, ptr(&t)) };
         }
-        let p = souris();
+        let p = ou.map_or_else(souris, |(x, y)| POINT { x, y });
         // Sans premier plan, un menu ne se ferme pas quand on clique ailleurs.
         let _ = SetForegroundWindow(h);
         let r = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, h, None);
