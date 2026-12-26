@@ -10,7 +10,7 @@ const TITRE: i32 = 30;
 const DUREE: f32 = 0.16;
 
 struct Vue { h: isize, titre: String, icone: isize, miniature: isize, depart: RECT, place: RECT, reduite: bool }
-struct Apercu { vues: Vec<Vue>, choix: usize, debut: Instant }
+struct Apercu { vues: Vec<Vue>, choix: usize, debut: Instant, souris: POINT }
 
 /// Range des fenetres de toutes formes, a la meme echelle, la plus grande possible.
 fn ranger(tailles: &[(i32, i32)], zone: RECT, ecart: i32, titre: i32) -> Vec<RECT> {
@@ -107,6 +107,7 @@ fn remplir(h: HWND, a: &mut Apercu, taches: &[Tache], active: isize) {
     for (v, p) in a.vues.iter_mut().zip(ranger(&tailles, RECT { left: marge, top: marge, right: ecr.right - marge, bottom: ecr.bottom - marge }, e(28), e(TITRE))) { v.place = p; }
     a.choix = taches.iter().position(|t| t.h == active).unwrap_or(0);
     a.debut = Instant::now();
+    a.souris = souris();
 }
 pub fn basculer(h: HWND, taches: &[Tache], active: isize) {
     let Some(a) = etat::<Apercu>(h) else { return };
@@ -128,6 +129,8 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         WM_PAINT => peindre(h, |t| a.dessiner(h, t)),
         WM_ERASEBKGND => return LRESULT(1),
         WM_TIMER => { a.poser(); if a.avance() >= 1.0 { let _ = KillTimer(h, 1); redessiner(h); } }
+        // Windows envoie un mouvement a l'ouverture meme si la souris n'a pas bouge : il volerait le choix du clavier.
+        WM_MOUSEMOVE if souris() == a.souris => {}
         WM_MOUSEMOVE => if let Some(n) = sous(a) { if n != a.choix { a.choix = n; redessiner(h); } },
         WM_LBUTTONUP => match sous(a) { Some(n) => choisir(h, a, n), None => fermer(h, a) },
         WM_KEYDOWN => {
@@ -147,7 +150,7 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     LRESULT(0)
 }
 pub fn creer_apercu() -> HWND {
-    creer(Forme { classe: "CoquilleApercu", titre: "", ex: WS_EX_TOPMOST | WS_EX_TOOLWINDOW, style: WS_POPUP, cadre: cadre(0, 0, 10, 10), double_clic: false }, procedure, Apercu { vues: vec![], choix: 0, debut: Instant::now() })
+    creer(Forme { classe: "CoquilleApercu", titre: "", ex: WS_EX_TOPMOST | WS_EX_TOOLWINDOW, style: WS_POPUP, cadre: cadre(0, 0, 10, 10), double_clic: false }, procedure, Apercu { vues: vec![], choix: 0, debut: Instant::now(), souris: POINT::default() })
 }
 #[cfg(test)]
 mod tests {
