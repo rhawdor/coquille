@@ -47,6 +47,7 @@ Get-Process explorer -ErrorAction SilentlyContinue | ForEach-Object { "explorer 
 $bn = Start-Process notepad -PassThru; Start-Sleep 2
 $chemin = (Get-Process notepad | Select-Object -First 1).Path; Get-Process notepad | Stop-Process -Force
 New-Item 'HKCU:\Software\Coquille' -Force | Out-Null; Set-ItemProperty 'HKCU:\Software\Coquille' Dock $chemin
+$env:COQUILLE_ESSAI = '1'
 Start-Process $Exe -ArgumentList '--garde', '--essai'
 Verifier 'Coquille prend la barre' (Attendre 20 { (Barre) -eq 'coquille' })
 Verifier 'Coquille tient le bureau' (Attendre 5 { $p = [W]::Proprio('Progman'); $p -and (Get-Process -Id $p).ProcessName -eq 'coquille' })
@@ -121,6 +122,7 @@ Detour 'montrer dans le dossier, depuis une appli' 'CoquilleFichiers' 'Windows' 
 Verifier 'et choisi aussi depuis une appli' (Attendre 4 $choix)
 Detour 'ouverture d''un dossier, depuis une appli' 'CoquilleFichiers' 'Fonts' { Start-Process 'C:\Windows\Fonts' }
 Cliquer ($milieu - 56) ($ecran.Height - 40); [System.Windows.Forms.SendKeys]::SendWait('^1'); Start-Sleep 3; Image '4c-icones'; [System.Windows.Forms.SendKeys]::SendWait('^2')
+Write-Host 'journal du detournement :'; Get-Content "$env:TEMP\coquille-detour.txt" -ErrorAction SilentlyContinue | ForEach-Object { "  > $_" } | Write-Host
 Detour 'panneau de configuration' 'CoquilleReglages' 'Réglages' { Start-Process control.exe }
 Detour 'programmes installes' 'CoquilleReglages' 'Réglages' { Start-Process appwiz.cpl }
 Verifier 'la barre reste a Coquille' ((Barre) -eq 'coquille')

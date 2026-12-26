@@ -114,18 +114,25 @@ pub unsafe extern "system" fn creation(_: HWINEVENTHOOK, _: u32, h: HWND, objet:
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let h = HWND(h as *mut _);
-        // Un Explorateur qui vient de demarrer met plus longtemps a choisir le fichier.
-        let ligne = ligne_recente(h);
-        let froid = ligne.is_some();
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let ligne = ligne_recente(pid);
+        // « explorer /select » confie souvent sa fenetre a un autre Explorateur : on retient ce qu'il demandait.
+        let demandes: Vec<PathBuf> = explorateurs().into_iter().filter_map(ligne_recente).filter_map(|l| match analyser(&sans_programme(&l)) { Some(Vers::Choisir(p)) => Some(p), _ => None }).collect();
+        trace(&format!("fenetre de {pid}, ligne {ligne:?}, fichiers demandes {demandes:?}"));
         let v = ligne.and_then(|l| analyser(&sans_programme(&l))).or_else(|| {
             for _ in 0..25 { std::thread::sleep(std::time::Duration::from_millis(120)); match lieu(h) {
                 // Le fichier a montrer est choisi un peu apres l'arrivee dans le dossier.
-                Some(d @ Vers::Dossier(_)) => { for _ in 0..if froid { 25 } else { 6 } { std::thread::sleep(std::time::Duration::from_millis(100)); if let Some(c @ Vers::Choisir(_)) = lieu(h) { return Some(c); } } return Some(d); }
+                Some(Vers::Dossier(d)) => {
+                    if let Some(p) = demandes.iter().find(|p| p.parent().is_some_and(|q| q.as_os_str().eq_ignore_ascii_case(&d))) { return Some(Vers::Choisir(p.clone())); }
+                    let d = Vers::Dossier(d);
+                    for _ in 0..6 { std::thread::sleep(std::time::Duration::from_millis(100)); if let Some(c @ Vers::Choisir(_)) = lieu(h) { return Some(c); } } return Some(d); }
                 None if IsWindow(h).as_bool() => {}
                 v => return v,
             } }
             None
         });
+        trace(&format!("  vers {v:?}"));
         v.unwrap_or(Vers::Dossier(PathBuf::new())).aller();
         for _ in 0..20 { if !IsWindow(h).as_bool() { break; } let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0)); std::thread::sleep(std::time::Duration::from_millis(250)); }
         CoUninitialize();
@@ -135,13 +142,29 @@ fn sans_programme(l: &str) -> String {
     let l = l.trim();
     match l.strip_prefix('"') { Some(r) => r.split_once('"').map_or("", |x| x.1), None => l.split_once(' ').map_or("", |x| x.1) }.trim().into()
 }
+/// Seulement pendant les essais : ce que le detournement a compris.
+fn trace(s: &str) {
+    use std::io::Write;
+    if std::env::var_os("COQUILLE_ESSAI").is_none() { return; }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("coquille-detour.txt")) { let _ = writeln!(f, "{s}"); }
+}
+fn explorateurs() -> Vec<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    let mut v = vec![];
+    unsafe {
+        let Ok(s) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return v };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut r = Process32FirstW(s, &mut e);
+        while r.is_ok() { if est_explorer(&etroit(&e.szExeFile)) { v.push(e.th32ProcessID); } r = Process32NextW(s, &mut e); }
+        let _ = CloseHandle(s);
+    }
+    v
+}
 /// La ligne de commande, seulement si le processus vient de naitre : ensuite, elle ne parle plus de cette fenetre.
-fn ligne_recente(h: HWND) -> Option<String> {
+fn ligne_recente(pid: u32) -> Option<String> {
     use windows::Win32::System::LibraryLoader::*;
     type Lire = unsafe extern "system" fn(HANDLE, i32, *mut u8, u32, *mut u32) -> i32;
     unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(h, Some(&mut pid));
         let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let r = (|| {
             let (mut ne, mut a, mut b, mut c) = Default::default();
