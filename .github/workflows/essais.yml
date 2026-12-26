@@ -22,3 +22,19 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: images, path: images }
+  publier:
+    # Le dernier programme qui a passe tous les essais, a une adresse fixe.
+    needs: [unitaires, reel]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+      - run: |
+          (cd images && zip -q ../images.zip *.png)
+          gh release view derniere >/dev/null 2>&1 || gh release create derniere --prerelease --target "$GITHUB_SHA" --title "Dernière version essayée" --notes "Construite et essayée automatiquement sur un vrai Windows."
+          gh release upload derniere coquille/coquille.exe images.zip --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
