@@ -16,6 +16,10 @@ public class W {
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   public static uint Devant() { uint p = 0; GetWindowThreadProcessId(GetForegroundWindow(), out p); return p; }
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  // PowerShell change $null en texte vide, qui ne trouve que les fenetres sans titre : ici, null reste null.
+  public static IntPtr Fen(string c) { return FindWindow(c, null); }
+  public static int Explorateurs() { int n = 0; IntPtr h = IntPtr.Zero; while ((h = FindWindowEx(IntPtr.Zero, h, "CabinetWClass", null)) != IntPtr.Zero) n++; return n; }
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, string t);
   public static bool Visible(string c) { return IsWindowVisible(FindWindow(c, null)); }
   public static uint Proprio(string c) { uint p = 0; GetWindowThreadProcessId(FindWindow(c, null), out p); return p; }
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr GetProp(IntPtr h, string n);
@@ -55,7 +59,7 @@ $n.ShowBalloonTip(5000, 'Bonjour', 'Une notification classique, avec des accents
 Start-Process notepad; Start-Sleep 3; Start-Process $Exe -ArgumentList '--fichiers', 'C:\Windows'
 Start-Sleep 4; Image '2-fenetres'
 # Dock : Applications, Fichiers, Bloc-notes (epingle), Terminal, Corbeille. Le Bloc-notes est donc au milieu des icones.
-$milieu = [int][W]::GetProp([W]::FindWindow('CoquilleDock', $null), 'CoquilleMilieu')
+$milieu = [int][W]::GetProp([W]::Fen('CoquilleDock'), 'CoquilleMilieu')
 function Cliquer($x, $y) { [void][W]::SetCursorPos($x - 3, $y); Start-Sleep -Milliseconds 200; [void][W]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 700; [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 1 }
 $ecran = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 [void][W]::SetCursorPos($milieu - 30, $ecran.Height - 40); Start-Sleep -Milliseconds 300
@@ -93,12 +97,13 @@ $avant = @(Get-Process coquille).Count
 [W]::Touches(0x5B, 0x45)
 Verifier 'Win+E ouvre les fichiers' (Attendre 6 { @(Get-Process coquille).Count -gt $avant })
 # Personne ne doit voir l'Explorateur : chaque demande doit finir dans une fenetre de Coquille.
-function Fermer($c) { foreach ($i in 1..12) { $h = [W]::FindWindow($c, $null); if ($h -eq [IntPtr]::Zero) { return }; [void][W]::PostMessage($h, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep -Milliseconds 200 } }
+function Fermer($c) { foreach ($i in 1..12) { $h = [W]::Fen($c); if ($h -eq [IntPtr]::Zero) { return }; [void][W]::PostMessage($h, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep -Milliseconds 200 } }
 function Detour($nom, $classe, $titre, $action) {
   Fermer 'CoquilleFichiers'; Fermer 'CoquilleReglages'
+  if ([W]::Fen('CoquilleFichiers') -ne [IntPtr]::Zero) { Write-Host '  des fenetres de fichiers sont restees ouvertes' }
   & $action
   $vu = Attendre 12 { [W]::FindWindow($classe, $titre) -ne [IntPtr]::Zero }
-  $parti = Attendre 8 { [W]::FindWindow('CabinetWClass', $null) -eq [IntPtr]::Zero }
+  $parti = Attendre 8 { [W]::Explorateurs() -eq 0 }
   if (-not ($vu -and $parti)) { Write-Host "  notre fenetre : $vu, Explorateur ferme : $parti"; Get-CimInstance Win32_Process -Filter "Name='explorer.exe' or Name='coquille.exe'" | ForEach-Object { "    " + $_.CommandLine } | Write-Host }
   Verifier "detour : $nom" ($vu -and $parti)
 }
@@ -110,7 +115,7 @@ Start-Sleep 1; Image '4-corbeille'
 Detour 'dossier' 'CoquilleFichiers' 'System32' { Start-Process explorer.exe 'C:\Windows\System32' }
 Detour 'fichier a montrer' 'CoquilleFichiers' 'Windows' { Start-Process explorer.exe '/select,C:\Windows\win.ini' }
 Start-Sleep 1; Image '4b-choisi'
-$choix = { [int][W]::GetProp([W]::FindWindow('CoquilleFichiers', $null), 'CoquilleChoix') -eq 1 }
+$choix = { [int][W]::GetProp([W]::Fen('CoquilleFichiers'), 'CoquilleChoix') -eq 1 }
 Verifier 'le fichier a montrer est choisi' (Attendre 4 $choix)
 Detour 'montrer dans le dossier, depuis une appli' 'CoquilleFichiers' 'Windows' { Write-Host "  code $([W]::Montrer('C:\Windows\win.ini'))" }
 Verifier 'et choisi aussi depuis une appli' (Attendre 4 $choix)

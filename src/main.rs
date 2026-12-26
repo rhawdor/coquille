@@ -45,6 +45,7 @@ fn main() {
         Some("--session") => session::session(a_option("--demarrage")),
         Some("--fichiers") => fichiers::fenetre(a.get(1).map(PathBuf::from), a_option("--choisir")),
         Some("--reglages") => reglages::fenetre(a.get(1).and_then(|p| p.to_str()).unwrap_or("affichage")),
+        Some("--vignettes") => coque::servir_vignettes(a.get(1).and_then(|t| t.to_str()?.parse().ok()).unwrap_or(72)),
         Some("--menu") => if let Some(p) = a.get(1) { menu_seul(p.into()) },
         Some("--installer") => std::process::exit(systeme::installer().is_err() as i32),
         Some("--desinstaller") => systeme::desinstaller(),

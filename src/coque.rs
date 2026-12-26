@@ -61,10 +61,47 @@ fn lire_vignette(chemin: &std::ffi::OsStr, t: i32, icone: bool) -> Option<Pixels
         let n = GetDIBits(dc, b, 0, h as u32, Some(px.as_mut_ptr() as _), &mut e, DIB_RGB_COLORS);
         let _ = DeleteDC(dc); let _ = DeleteObject(b);
         if px.iter().all(|p| *p == 0) { return None; }
+        // Une couleur plus forte que sa transparence : l'image n'est pas « premultipliee », il faut le faire.
+        if px.iter().any(|p| { let a = p >> 24; a > 0 && (p >> 16 & 255 > a || p >> 8 & 255 > a || p & 255 > a) }) {
+            for p in &mut px { let a = *p >> 24; let c = |d: u32| (*p >> d & 255) * a / 255 << d; *p = a << 24 | c(16) | c(8) | c(0); }
+        }
         // Certains apercus n'ont pas de transparence du tout : sans cela, ils seraient invisibles.
         if px.iter().all(|p| p >> 24 == 0) { for p in &mut px { *p |= 0xFF00_0000; } }
         (n > 0).then_some((px, l, h))
     }
+}
+
+/// Lit « numero, tabulation, adresse » par ligne et ecrit les images. Dans un processus a part : Windows y garde
+/// toutes ses grandes icones en memoire, et une extension fragile ne peut pas faire tomber la session.
+pub fn servir_vignettes(t: i32) {
+    use std::io::{BufRead, Write};
+    unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+    let mut s = std::io::stdout().lock();
+    for l in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let Some((n, (px, l, h))) = l.split_once('\t').and_then(|(n, a)| Some((n.parse::<i32>().ok()?, vignette(a.as_ref(), t, true)?))) else { continue };
+        let mut o: Vec<u8> = [n, l, h].iter().flat_map(|v| v.to_le_bytes()).collect();
+        o.extend(px.iter().flat_map(|p| p.to_le_bytes()));
+        if s.write_all(&o).and_then(|_| s.flush()).is_err() { return; }
+    }
+}
+/// Rend chaque image a `recu` des qu'elle arrive. Bloquant.
+pub fn demander_vignettes(v: Vec<(usize, std::ffi::OsString)>, t: i32, mut recu: impl FnMut(usize, Pixels)) -> std::io::Result<()> {
+    use std::{io::{Read, Write}, process::*};
+    let mut e = Command::new(moi()).args(["--vignettes", &t.to_string()]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let (mut vers, mut de) = (e.stdin.take().unwrap(), e.stdout.take().unwrap());
+    // Deux fils : ecrire tout avant de lire bloquerait des que les tuyaux sont pleins.
+    std::thread::spawn(move || { for (n, a) in v { if writeln!(vers, "{n}\t{}", a.to_string_lossy()).is_err() { return; } } });
+    let mut t = [0u8; 12];
+    while de.read_exact(&mut t).is_ok() {
+        let i = |k: usize| i32::from_le_bytes(t[k..k + 4].try_into().unwrap());
+        let (n, l, h) = (i(0), i(4), i(8));
+        if !(1..=1024).contains(&l) || !(1..=1024).contains(&h) { break; }
+        let mut o = vec![0u8; (l * h * 4) as usize];
+        de.read_exact(&mut o)?;
+        recu(n as usize, (o.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect(), l, h));
+    }
+    drop(de);
+    e.wait().map(|_| ())
 }
 
 // ---- corbeille ----

@@ -119,14 +119,11 @@ impl Grille {
         if self.demandees || v.is_empty() { return; }
         self.demandees = true;
         let (t, h) = (ech(h, ICONE as i32), h.0 as isize);
-        std::thread::spawn(move || unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
-            for (i, a) in v {
-                let Some(p) = coque::vignette(&a, t, true) else { continue };
+        std::thread::spawn(move || {
+            let _ = coque::demander_vignettes(v, t, |i, p| unsafe {
                 let p = Box::into_raw(Box::new(p));
                 if PostMessageW(HWND(h as *mut _), IMAGE, WPARAM(i), LPARAM(p as isize)).is_err() { drop(Box::from_raw(p)); }
-            }
-            windows::Win32::System::Com::CoUninitialize();
+            });
         });
     }
 }
