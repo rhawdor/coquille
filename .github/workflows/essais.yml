@@ -1,0 +1,24 @@
+name: Essais
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  unitaires:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test
+  reel:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with: { name: coquille, path: target/release/coquille.exe }
+      - run: ./outils/essai_reel.ps1 -Exe target/release/coquille.exe
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: images, path: images }
