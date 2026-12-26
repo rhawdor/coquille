@@ -105,8 +105,28 @@ pub fn est_fenetre_explorer(h: HWND) -> bool {
     unsafe { GetClassNameW(h, &mut c); }
     ["CabinetWClass", "ExploreWClass"].contains(&etroit(&c).as_str())
 }
+/// « explorer /select » confie sa fenetre a un autre Explorateur et disparait aussitot : on note ce qu'il
+/// demandait des sa premiere fenetre, meme cachee.
+static DEMANDES: std::sync::Mutex<Vec<(std::time::Instant, PathBuf)>> = std::sync::Mutex::new(vec![]);
+static VU: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+unsafe fn retenir(h: HWND) {
+    let mut pid = 0;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    if pid == 0 || VU.swap(pid, std::sync::atomic::Ordering::Relaxed) == pid { return; }
+    let Some(l) = ligne_recente(pid) else { return };
+    let programme = l.trim().strip_prefix('"').map_or_else(|| l.trim().split(' ').next(), |r| r.split('"').next()).unwrap_or("");
+    if !est_explorer(programme) { return; }
+    trace(&format!("vu {pid} : {l}"));
+    if let Some(Vers::Choisir(p)) = analyser(&sans_programme(&l)) {
+        let mut d = DEMANDES.lock().unwrap();
+        d.retain(|(t, _)| t.elapsed().as_secs() < 5);
+        d.push((std::time::Instant::now(), p));
+    }
+}
 pub unsafe extern "system" fn creation(_: HWINEVENTHOOK, _: u32, h: HWND, objet: i32, _: i32, _: u32, _: u32) {
-    if objet != 0 || !est_fenetre_explorer(h) { return; }
+    if objet != 0 { return; }
+    retenir(h);
+    if !est_fenetre_explorer(h) { return; }
     // Invisible avant meme d'avoir ete dessinee ; elle ne sert plus qu'a dire ce qu'elle voulait montrer.
     SetWindowLongW(h, GWL_EXSTYLE, GetWindowLongW(h, GWL_EXSTYLE) | (WS_EX_LAYERED | WS_EX_TRANSPARENT).0 as i32);
     let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
@@ -117,8 +137,7 @@ pub unsafe extern "system" fn creation(_: HWINEVENTHOOK, _: u32, h: HWND, objet:
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
         let ligne = ligne_recente(pid);
-        // « explorer /select » confie souvent sa fenetre a un autre Explorateur : on retient ce qu'il demandait.
-        let demandes: Vec<PathBuf> = explorateurs().into_iter().filter_map(ligne_recente).filter_map(|l| match analyser(&sans_programme(&l)) { Some(Vers::Choisir(p)) => Some(p), _ => None }).collect();
+        let demandes: Vec<PathBuf> = DEMANDES.lock().unwrap().iter().filter(|(t, _)| t.elapsed().as_secs() < 5).map(|(_, p)| p.clone()).collect();
         trace(&format!("fenetre de {pid}, ligne {ligne:?}, fichiers demandes {demandes:?}"));
         let v = ligne.and_then(|l| analyser(&sans_programme(&l))).or_else(|| {
             for _ in 0..25 { std::thread::sleep(std::time::Duration::from_millis(120)); match lieu(h) {
@@ -126,7 +145,7 @@ pub unsafe extern "system" fn creation(_: HWINEVENTHOOK, _: u32, h: HWND, objet:
                 Some(Vers::Dossier(d)) => {
                     if let Some(p) = demandes.iter().find(|p| p.parent().is_some_and(|q| q.as_os_str().eq_ignore_ascii_case(&d))) { return Some(Vers::Choisir(p.clone())); }
                     let d = Vers::Dossier(d);
-                    for _ in 0..6 { std::thread::sleep(std::time::Duration::from_millis(100)); if let Some(c @ Vers::Choisir(_)) = lieu(h) { return Some(c); } } return Some(d); }
+                    for _ in 0..6 { trace(&format!("  {}", apercu(h))); std::thread::sleep(std::time::Duration::from_millis(100)); if let Some(c @ Vers::Choisir(_)) = lieu(h) { return Some(c); } } return Some(d); }
                 None if IsWindow(h).as_bool() => {}
                 v => return v,
             } }
@@ -147,18 +166,6 @@ fn trace(s: &str) {
     use std::io::Write;
     if std::env::var_os("COQUILLE_ESSAI").is_none() { return; }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("coquille-detour.txt")) { let _ = writeln!(f, "{s}"); }
-}
-fn explorateurs() -> Vec<u32> {
-    use windows::Win32::System::Diagnostics::ToolHelp::*;
-    let mut v = vec![];
-    unsafe {
-        let Ok(s) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return v };
-        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut r = Process32FirstW(s, &mut e);
-        while r.is_ok() { if est_explorer(&etroit(&e.szExeFile)) { v.push(e.th32ProcessID); } r = Process32NextW(s, &mut e); }
-        let _ = CloseHandle(s);
-    }
-    v
 }
 /// La ligne de commande, seulement si le processus vient de naitre : ensuite, elle ne parle plus de cette fenetre.
 fn ligne_recente(pid: u32) -> Option<String> {
@@ -183,6 +190,23 @@ fn ligne_recente(pid: u32) -> Option<String> {
         let _ = CloseHandle(p);
         r
     }
+}
+/// Pour la trace : combien d'elements, combien de choisis, lequel a le curseur.
+fn apercu(h: HWND) -> String {
+    if std::env::var_os("COQUILLE_ESSAI").is_none() { return String::new(); }
+    let r = || unsafe {
+        let l: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).ok()?;
+        for i in 0..l.Count().ok()? {
+            let Ok(d) = l.Item(&windows::core::VARIANT::from(i)) else { continue };
+            let Ok(w) = d.cast::<IWebBrowser2>() else { continue };
+            if w.HWND().map(|x| x.0 as isize) != Ok(h.0 as isize) { continue; }
+            let b: IShellBrowser = d.cast::<IServiceProvider>().ok()?.QueryService(&SID_STopLevelBrowser).ok()?;
+            let v: IFolderView = b.QueryActiveShellView().ok()?.cast().ok()?;
+            return Some(format!("elements {:?}, choisis {:?}, curseur {:?}", v.ItemCount(SVGIO_ALLVIEW).ok(), v.ItemCount(SVGIO_SELECTION).ok(), v.GetFocusedItem().ok()));
+        }
+        None
+    };
+    r().unwrap_or_else(|| "vue illisible".into())
 }
 /// Demande a la fenetre elle-meme quel dossier elle montre, et ce qui y est choisi.
 fn lieu(h: HWND) -> Option<Vers> {
