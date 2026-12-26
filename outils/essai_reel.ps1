@@ -14,6 +14,8 @@ public class W {
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   public static uint Devant() { uint p = 0; GetWindowThreadProcessId(GetForegroundWindow(), out p); return p; }
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  public static bool Visible(string c) { return IsWindowVisible(FindWindow(c, null)); }
   public static uint Proprio(string c) { uint p = 0; GetWindowThreadProcessId(FindWindow(c, null), out p); return p; }
   public static void Touches(params byte[] k) { foreach (var x in k) keybd_event(x,0,0,UIntPtr.Zero); Array.Reverse(k); foreach (var x in k) keybd_event(x,0,2,UIntPtr.Zero); }
 }
@@ -55,6 +57,14 @@ $ecran = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 [void][W]::SetCursorPos($ecran.Width / 2, 300); Start-Sleep 1; Image '2b-clic'
 Write-Host "Devant : $((Get-Process -Id ([W]::Devant())).ProcessName)"
 Verifier 'un clic dans le Dock active la fenetre' ((Get-Process -Id ([W]::Devant())).ProcessName -match 'notepad')
+[W]::Touches(0x5B, 0x09); Start-Sleep 2; Image '2c-apercu'
+Verifier 'Win+Tab montre toutes les fenetres' ([W]::Visible('CoquilleApercu'))
+$devant = [W]::GetForegroundWindow()
+[W]::Touches(0x27); Start-Sleep -Milliseconds 300; [W]::Touches(0x0D); Start-Sleep 1; Image '2d-choix'
+Write-Host "Devant apres le choix : $((Get-Process -Id ([W]::Devant())).ProcessName)"
+Verifier 'choisir une miniature active une autre fenetre' (-not [W]::Visible('CoquilleApercu') -and [W]::GetForegroundWindow() -ne $devant -and (Get-Process -Id ([W]::Devant())).ProcessName -notmatch 'notepad')
+[W]::Touches(0x5B, 0x09); Start-Sleep 1; [W]::Touches(0x1B); Start-Sleep 1
+Verifier 'Echap referme la vue' (-not [W]::Visible('CoquilleApercu'))
 [W]::Touches(0x5B); Start-Sleep 2; Image '3-menu'
 [System.Windows.Forms.SendKeys]::SendWait('power'); Start-Sleep 1; Image '3b-recherche'
 [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1

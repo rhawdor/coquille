@@ -10,6 +10,7 @@ Double-cliquer sur `coquille.exe` : **Essayer** (rien n'est installé), **Instal
 | Touche | Effet |
 |---|---|
 | Win, Win+S | Recherche : applis, calculs, commandes |
+| Win+Tab | Toutes les fenêtres en miniature ; clic, ou flèches puis Entrée |
 | Win+E / Win+R / Win+D | Fichiers / Exécuter / Bureau |
 | Win+flèches / Win+1…9 | Ranger la fenêtre / activer la n-ième icône du Dock |
 | Clic droit dans le Dock | Garder ou retirer un programme, choisir une fenêtre |
@@ -22,4 +23,4 @@ Double-cliquer sur `coquille.exe` : **Essayer** (rien n'est installé), **Instal
 `cargo test` lance les essais unitaires. `outils/essai_reel.ps1` remplace vraiment l'interface : à réserver à une machine jetable (c'est ce que fait l'intégration continue).
 
 ## Organisation
-`session.rs` gardien et raccourcis · `barre.rs` barre du haut et suivi des fenêtres · `dock.rs` Dock · `lisse.rs` dessin transparent · `plateau.rs` zone système · `menu.rs` recherche · `bureau.rs` bureau · `fichiers.rs` fichiers · `coque.rs` fonctions du Shell Windows · `systeme.rs` démarrage, son, alimentation, installation · `wifi.rs` Wi-Fi.
+`session.rs` gardien et raccourcis · `barre.rs` barre du haut et suivi des fenêtres · `dock.rs` Dock · `apercu.rs` vue des fenêtres · `lisse.rs` dessin transparent · `plateau.rs` zone système · `menu.rs` recherche · `bureau.rs` bureau · `fichiers.rs` fichiers · `coque.rs` fonctions du Shell Windows · `systeme.rs` démarrage, son, alimentation, installation · `wifi.rs` Wi-Fi.

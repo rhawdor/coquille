@@ -11,6 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const BUREAU: u32 = WM_APP + 10;
 pub const NUMERO: u32 = WM_APP + 11;
+pub const APERCU: u32 = WM_APP + 12;
 const RETOUR: i32 = 10;
 
 static BARRE: AtomicIsize = AtomicIsize::new(0);
@@ -28,8 +29,8 @@ unsafe extern "system" fn clavier(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
     CallNextHookEx(None, n, w, l)
 }
-const TOUCHES: [(u32, u32); 13] = [
-    (1, b'E' as u32), (2, b'R' as u32), (3, b'D' as u32), (4, b'S' as u32), (5, b'X' as u32), (6, b'I' as u32), (7, 0x25), (8, 0x27), (9, 0x26), (10, 0x28), (11, b'M' as u32), (12, b'P' as u32), (13, b'Q' as u32),
+const TOUCHES: [(u32, u32); 14] = [
+    (1, b'E' as u32), (2, b'R' as u32), (3, b'D' as u32), (4, b'S' as u32), (5, b'X' as u32), (6, b'I' as u32), (7, 0x25), (8, 0x27), (9, 0x26), (10, 0x28), (11, b'M' as u32), (12, b'P' as u32), (13, b'Q' as u32), (14, 9),
 ];
 pub fn raccourci(n: i32, barre: HWND, m: HWND) {
     unsafe {
@@ -41,6 +42,7 @@ pub fn raccourci(n: i32, barre: HWND, m: HWND) {
             5 => { ouvrir("taskmgr.exe", ""); }
             6 => { ouvrir("control.exe", ""); }
             7..=10 => ranger(GetForegroundWindow(), n),
+            14 => { let _ = PostMessageW(barre, APERCU, WPARAM(0), LPARAM(0)); }
             12 => { ouvrir("DisplaySwitch.exe", ""); }
             20..=28 => { let _ = PostMessageW(barre, NUMERO, WPARAM(n as usize - 20), LPARAM(0)); }
             _ => {}
@@ -53,7 +55,7 @@ pub fn ranger(h: HWND, n: i32) {
     unsafe {
         let mut c = [0u16; 32];
         GetClassNameW(h, &mut c);
-        if h.is_invalid() || ["Progman", "Shell_TrayWnd", "CoquilleMenu", "CoquilleDock"].contains(&etroit(&c).as_str()) { return; }
+        if h.is_invalid() || ["Progman", "Shell_TrayWnd", "CoquilleMenu", "CoquilleDock", "CoquilleApercu"].contains(&etroit(&c).as_str()) { return; }
         match n {
             9 => { let _ = ShowWindowAsync(h, SW_MAXIMIZE); return; }
             10 => { let _ = ShowWindowAsync(h, if IsZoomed(h).as_bool() { SW_RESTORE } else { SW_MINIMIZE }); return; }

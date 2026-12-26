@@ -150,6 +150,16 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     }
     LRESULT(0)
 }
+/// Le fond d'ecran principal, attenue, pour d'autres vues. `force` va de 0 a 255.
+pub fn peindre_fond(t: &Toile, force: u8) {
+    unsafe {
+        let Some(b) = FindWindowW(windows::core::w!("Progman"), None).ok().filter(|h| { let mut p = 0; GetWindowThreadProcessId(*h, Some(&mut p)); p == std::process::id() }).and_then(etat::<Bureau>) else { return };
+        let (e, s) = (etendue(), CreateCompatibleDC(t.dc));
+        let a = SelectObject(s, b.fond);
+        let _ = GdiAlphaBlend(t.dc, 0, 0, t.l, t.h, s, -e.left, -e.top, t.l, t.h, BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: force, AlphaFormat: 0 });
+        SelectObject(s, a); let _ = DeleteDC(s);
+    }
+}
 fn refaire_fond(h: HWND, b: &mut Bureau) {
     unsafe { let _ = DeleteObject(b.fond); }
     b.fond = fond(h);

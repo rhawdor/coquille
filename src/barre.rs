@@ -1,6 +1,6 @@
 //! La barre du haut : menus, programme actif, zone systeme, reseau, son, batterie, horloge.
 //! Elle suit aussi les fenetres ouvertes, pour le Dock.
-use crate::{avis::Avis, commun::*, coque, dessin::*, dock, menu, plateau::Plateau, systeme, wifi};
+use crate::{apercu, avis::Avis, commun::*, coque, dessin::*, dock, menu, plateau::Plateau, systeme, wifi};
 use std::collections::HashMap;
 use windows::core::w;
 use windows::Win32::Foundation::*;
@@ -32,7 +32,7 @@ enum Zone { Coquille, Programme, Aller, Fenetres, Plateau(usize), Reseau, Volume
 #[derive(Clone, PartialEq)]
 pub struct Tache { pub h: isize, pub titre: String, pub prog: String, pub icone: isize, pub appelle: bool }
 struct Barre {
-    menu: HWND, dock: HWND, noms: HashMap<String, String>, avis: Avis, taches: Vec<Tache>, icones: HashMap<isize, isize>, plateau: Plateau,
+    menu: HWND, dock: HWND, apercu: HWND, noms: HashMap<String, String>, avis: Avis, taches: Vec<Tache>, icones: HashMap<isize, isize>, plateau: Plateau,
     zones: Vec<(RECT, Zone)>, survol: Option<Zone>, active: isize, crochet: u32,
     volume: Option<(u32, bool)>, batterie: Option<(u8, bool)>, en_ligne: bool, heure: (u16, u16), tours: u32,
     reduites: Vec<isize>, suivi: bool, haut: i32,
@@ -173,7 +173,7 @@ impl Barre {
             let mut c = [0u16; 32];
             GetClassNameW(f, &mut c);
             let e = ecran();
-            let plein = !f.is_invalid() && etroit(&c) != "Progman" && GetWindowRect(f, &mut r).is_ok() && r.left <= 0 && r.top <= 0 && r.right >= e.right && r.bottom >= e.bottom;
+            let plein = !f.is_invalid() && !["Progman", "CoquilleApercu"].contains(&etroit(&c).as_str()) && GetWindowRect(f, &mut r).is_ok() && r.left <= 0 && r.top <= 0 && r.right >= e.right && r.bottom >= e.bottom;
             let dessus = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32).contains(WS_EX_TOPMOST);
             if plein == dessus { let _ = ShowWindow(self.dock, if plein { SW_HIDE } else { SW_SHOWNOACTIVATE }); let _ = SetWindowPos(h, if plein { HWND_BOTTOM } else { HWND_TOPMOST }, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
         }
@@ -232,12 +232,12 @@ fn ouvrir_menu(h: HWND, b: &mut Barre, z: Zone) {
             match menu_a(h, &n, p) { Some(i) if i < l.len() => if let Some(d) = coque::dossier_connu(l[i].1) { ouvrir_dossier(d.as_os_str()) }, Some(_) => ouvrir_dossier("".as_ref()), None => {} }
         }
         Zone::Fenetres => {
-            let mut n = vec!["Afficher le bureau".to_string()];
+            let mut n = vec!["Afficher le bureau".to_string(), "Toutes les fenêtres (Win + Tab)".into()];
             if !b.taches.is_empty() { n.push(String::new()); }
             n.extend(b.taches.iter().map(|t| format!("{}{}", if t.h == b.active { "✓ " } else { "" }, t.titre.replace('&', "&&"))));
             let ids: Vec<isize> = b.taches.iter().map(|t| t.h).collect();
             let v: Vec<&str> = n.iter().map(|s| s.as_str()).collect();
-            match menu_a(h, &v, p) { Some(0) => b.bureau(), Some(i) if i >= 2 => activer(HWND(ids[i - 2] as *mut _)), _ => {} }
+            match menu_a(h, &v, p) { Some(0) => b.bureau(), Some(1) => apercu::basculer(b.apercu, &b.taches, b.active), Some(i) if i >= 3 => activer(HWND(ids[i - 3] as *mut _)), _ => {} }
         }
         _ => {}
     }
@@ -320,6 +320,7 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             if pid == std::process::id() && etroit(&c) != "Progman" { return LRESULT(0); }
             b.active = l.0; b.laisser_passer(h); b.actualiser_taches(); if let Some(t) = b.taches.iter_mut().find(|t| t.h == l.0) { t.appelle = false; } redessiner(h); }
         crate::session::BUREAU => b.bureau(),
+        crate::session::APERCU => { b.actualiser_taches(); apercu::basculer(b.apercu, &b.taches, b.active); }
         crate::session::NUMERO => { let _ = PostMessageW(b.dock, m, w, l); }
         WM_DISPLAYCHANGE => placer(h, b),
         WM_ENDSESSION => if w.0 != 0 { std::process::exit(0) },
@@ -354,7 +355,7 @@ fn placer(h: HWND, b: &mut Barre) {
 }
 pub fn creer_barre(menu: HWND) -> HWND {
     unsafe {
-        let b = Barre { menu, dock: dock::creer_dock(menu), noms: HashMap::new(), avis: Avis::creer(), taches: vec![], icones: HashMap::new(), plateau: Plateau::default(), zones: vec![], survol: None, active: GetForegroundWindow().0 as isize,
+        let b = Barre { menu, dock: dock::creer_dock(menu), apercu: apercu::creer_apercu(), noms: HashMap::new(), avis: Avis::creer(), taches: vec![], icones: HashMap::new(), plateau: Plateau::default(), zones: vec![], survol: None, active: GetForegroundWindow().0 as isize,
             crochet: RegisterWindowMessageW(w!("SHELLHOOK")), volume: None, batterie: None, en_ligne: false, heure: (99, 99), tours: 0, reduites: vec![], suivi: false, haut: 0 };
         // Ce nom de classe est celui que les programmes cherchent pour poser leur icone.
         let h = creer(Forme { classe: "Shell_TrayWnd", titre: "", ex: WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, style: WS_POPUP | WS_CLIPCHILDREN, cadre: cadre(0, 0, 10, 10), double_clic: false }, procedure, b);
